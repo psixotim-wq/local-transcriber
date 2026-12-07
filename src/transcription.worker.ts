@@ -1,4 +1,5 @@
-import { env, pipeline } from '@huggingface/transformers';
+import { env, pipeline, AutoModel, AutoModelForAudioFrameClassification, AutoProcessor } from '@huggingface/transformers';
+import { diarize, DEFAULT_DIARIZE_CONFIG } from '@yourdevice/engine';
 import type { TranscriptionResult } from './transcription';
 
 type Request = { audio: Float32Array; model?: string; wasmPaths?: string; offline?: boolean; localModelPath?: string };
@@ -40,7 +41,37 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
       self.postMessage({ type: 'progress', progress: { phase: 'transcribing', progress: Math.min(1, (offset + slice.length) / data.audio.length) } });
     }
-    const result: TranscriptionResult = { text: texts.filter(Boolean).join(' '), segments, diarization: 'unavailable' };
+    await asr.dispose();
+    let status: TranscriptionResult['diarization'] = 'unavailable';
+    try {
+      const segRepo = 'onnx-community/pyannote-segmentation-3.0';
+      const embRepo = 'onnx-community/wespeaker-voxceleb-resnet34-LM';
+      const opts = { device: 'wasm' as const, dtype: 'q8' as const };
+      const [segModel, segProcessor, embModel, embProcessor] = await Promise.all([
+        AutoModelForAudioFrameClassification.from_pretrained(segRepo, opts), AutoProcessor.from_pretrained(segRepo),
+        AutoModel.from_pretrained(embRepo, opts), AutoProcessor.from_pretrained(embRepo),
+      ]);
+      try {
+        const turns = await diarize(data.audio,
+          async audio => (await segModel(await segProcessor(audio))).logits.tolist()[0] as number[][],
+          async audio => {
+            const output = await embModel(await embProcessor(audio));
+            const tensor = output.embeddings ?? output.logits ?? Object.values(output)[0];
+            return Float32Array.from(tensor.tolist()[0] as number[]);
+          }, { ...DEFAULT_DIARIZE_CONFIG, clusterThreshold: 0.5 });
+        for (const segment of segments) {
+          let best = 0;
+          for (const turn of turns) {
+            const overlap = Math.max(0, Math.min(segment.end, turn.end) - Math.max(segment.start, turn.start));
+            if (overlap > best) { best = overlap; segment.speaker = turn.speaker; }
+          }
+        }
+        if (turns.length) status = 'available';
+      } finally { await Promise.all([segModel.dispose(), embModel.dispose()]); }
+    } catch (error) {
+      self.postMessage({ type: 'progress', progress: { phase: 'loading', detail: { diarizationError: String(error) } } });
+    }
+    const result: TranscriptionResult = { text: texts.filter(Boolean).join(' '), segments, diarization: status };
     self.postMessage({ type: 'result', result });
   } catch (error) {
     self.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) });

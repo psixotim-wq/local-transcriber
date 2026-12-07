@@ -1,9 +1,5 @@
-/** Speaker diarization is not implemented: Whisper timestamps do not identify voices.
- * A browser-compatible diarization model and validated speaker-to-word alignment are
- * required before returning speaker labels. Null means unknown, not a single speaker.
- */
-export type TranscriptSegment = { text: string; start: number; end: number; speaker: null };
-export type TranscriptionResult = { text: string; segments: TranscriptSegment[]; diarization: 'unavailable' };
+export type TranscriptSegment = { text: string; start: number; end: number; speaker: string | null };
+export type TranscriptionResult = { text: string; segments: TranscriptSegment[]; diarization: 'available' | 'unavailable' };
 export type TranscriptionProgress =
   | { phase: 'loading'; detail: unknown }
   | { phase: 'transcribing'; progress: number };
