@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL } from './model-choice';
 export type TranscriptSegment = { text: string; start: number; end: number; speaker: string | null };
 export type TranscriptionResult = { text: string; segments: TranscriptSegment[]; diarization: 'available' | 'unavailable' };
 export type TranscriptionProgress =
@@ -60,7 +61,7 @@ export async function transcribe(file: Blob, options: TranscriptionOptions = {})
       else if (data.type === 'error') finish(new Error(data.message));
     };
     try {
-      worker.postMessage({ audio, model: options.model, wasmPaths: options.wasmPaths, offline: options.offline, localModelPath: options.localModelPath }, [audio.buffer]);
+      worker.postMessage({ audio, model: options.model ?? DEFAULT_MODEL, wasmPaths: options.wasmPaths, offline: options.offline, localModelPath: options.localModelPath }, [audio.buffer]);
     } catch (error) { finish(error); }
   });
 }

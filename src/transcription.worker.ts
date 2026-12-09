@@ -7,6 +7,12 @@ type Request = { audio: Float32Array; model?: string; wasmPaths?: string; offlin
 self.onmessage = async ({ data }: MessageEvent<Request>) => {
   try {
     if (!(data.audio instanceof Float32Array) || !data.audio.length) throw new Error('Audio contains no samples');
+    if (data.model === 'gigaam-v3-ctc') {
+      const { transcribeGigaam } = await import('./gigaam');
+      const result = await transcribeGigaam(data.audio, data.offline ?? false, progress => self.postMessage({ type: 'progress', progress }));
+      self.postMessage({ type: 'result', result });
+      return;
+    }
     if (data.localModelPath) {
       env.allowLocalModels = true;
       env.localModelPath = data.localModelPath;
