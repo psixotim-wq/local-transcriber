@@ -1,9 +1,46 @@
 import { useEffect, useRef, useState } from 'react';
-import { clearRecordingChunks, deleteRecording, finalizeRecording, getRecordingAudio, listRecordings, saveRecording, saveRecordingChunk, type Recording, type Segment } from './storage';
-import { transcribe, initializeTranscriber, type TranscriptionProgress } from './transcription';
+import { deleteRecordingAudio, deleteRecording, finalizeRecording, getRecordingAudio, listRecordings, saveRecording, saveRecordingChunk, type Recording, type Segment } from './storage';
+import { transcribe, transcribePcm, initializeTranscriber, type TranscriptionProgress } from './transcription';
+import { startLiveCapture } from './live-capture';
+import type { LiveAudioSegment } from './live-audio';
 import { DEFAULT_MODEL, modelName, type ModelChoice } from './model-choice';
 import { DraftSaveGuard } from './draft-save-guard';
+import { ProcessProgress } from './ProcessProgress';
+import { formatElapsed, progressViewForModel, type ProcessProgressView } from './process-progress';
 import { BUILD_NUMBER } from './build-info';
+import { renameSpeaker } from './speaker-tools';
+import { EmergencyAudioBuffer, loadCommittedAudioChunks } from './emergency-audio';
+import { exportProject, importProject, MAX_ARCHIVE_CHARS } from './project-archive';
+
+// Bound live inference memory; the independent recorder retains the complete original.
+export function createLiveSession(
+  start: (emit: (audio: LiveAudioSegment) => void) => Promise<() => Promise<void>>,
+  process: (audio: LiveAudioSegment) => Promise<void>,
+  onOverflow: () => void,
+  onError: (error: unknown) => void = () => {},
+) {
+  let queue = Promise.resolve(); let pending = 0; let closed = false; let warned = false;
+  const emit = (audio: LiveAudioSegment) => {
+    if (closed) return;
+    if (pending >= 8) { if (!warned) { warned = true; onOverflow(); } return; }
+    pending++;
+    queue = queue.then(() => process(audio)).catch(onError).finally(() => { pending--; });
+  };
+  const startup = Promise.resolve().then(() => start(emit)).catch(error => { onError(error); return null; });
+  let stopping: Promise<void> | undefined;
+  return { stop: () => stopping ??= (async () => {
+    try { const stop = await startup; if (stop) await stop(); }
+    catch (error) { onError(error); }
+    finally { closed = true; }
+    await queue;
+  })() };
+}
+
+export async function waitForLiveStop(stop: Promise<void>, timeoutMs = 30000): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([stop.then(() => true), new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); })]); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+}
 
 const uid = () => crypto.randomUUID();
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -63,36 +100,94 @@ function MicrophoneMonitor({ input }: { input: MediaStream }) {
 export default function App() {
   const [model, setModel] = useState<ModelChoice>(DEFAULT_MODEL);
   const [modelState, setModelState] = useState<ModelState>({ phase: 'checking' });
+  const [processState, setProcessState] = useState<ProcessProgressView>({ phase: 'checking', title: `Проверяем ${modelName(DEFAULT_MODEL)}`, detail: 'Подготавливаем распознавание на этом устройстве…' });
   const [items, setItems] = useState<Recording[]>([]); const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<Recording | null>(null); const [dirty, setDirty] = useState(false);
-  const [error, setError] = useState(''); const [status, setStatus] = useState(''); const [recording, setRecording] = useState(false); const [busy, setBusy] = useState(false); const [audioUrl, setAudioUrl] = useState('');
+  const [error, setError] = useState(''); const [recording, setRecording] = useState(false); const [busy, setBusy] = useState(false); const [audioUrl, setAudioUrl] = useState('');
   const [liveText, setLiveText] = useState<Segment[]>([]); const [finishing, setFinishing] = useState(false);
-  const recorder = useRef<MediaRecorder | null>(null); const stream = useRef<MediaStream | null>(null); const controller = useRef<AbortController | null>(null); const starting = useRef(false); const modelAttempt = useRef(0);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [requestingMicrophone, setRequestingMicrophone] = useState(false);
+  const [emergency, setEmergency] = useState<{ buffer: EmergencyAudioBuffer; title: string; ready: boolean } | null>(null);
+  const emergencyRef = useRef(false);
+  const recordingGuard = useRef(false);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => { if (emergencyRef.current || recordingGuard.current) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, []);
+  const recorder = useRef<MediaRecorder | null>(null); const stream = useRef<MediaStream | null>(null); const controller = useRef<AbortController | null>(null); const starting = useRef(false); const modelAttempt = useRef(0); const recordingStartedAt = useRef<number | null>(null);
   const draftSaveGuard = useRef(new DraftSaveGuard()).current;
   const markDraftDirty = () => { draftSaveGuard.markEdited(); setDirty(true); };
+  const setStatus = (text: string) => {
+    if (!text) return;
+    const recognition = text.match(/Распознавание(?: фрагмента)?:\s*(\d+)%/i);
+    if (recognition) {
+      setProcessState({ phase: 'transcribing', title: recognition[0].startsWith('Распознавание фрагмента') ? 'Распознаём фрагмент аудио' : 'Распознаём аудио', ratio: Number(recognition[1]) / 100 });
+      return;
+    }
+    if (text.startsWith('Идёт запись.')) {
+      const elapsedSeconds = recordingStartedAt.current === null ? 0 : (Date.now() - recordingStartedAt.current) / 1000;
+      setProcessState({ phase: 'recording', title: 'Записываем аудио', detail: 'Аудио сохраняется локально; распознавание выполняется по фрагментам.', elapsedSeconds });
+      return;
+    }
+    if (/новые изменения|незавершённая запись/i.test(text)) {
+      setProcessState({ phase: 'attention', title: 'Требуется внимание', detail: text });
+      return;
+    }
+    if (/не получено|не полностью|не удалось|ошибка/i.test(text)) {
+      setProcessState({ phase: 'error', title: 'Операция завершилась не полностью', detail: text });
+      return;
+    }
+    if (modelState.phase !== 'ready' && /модель|проверяем|загрузка|запускаем/i.test(text)) return;
+    setProcessState({ phase: 'done', title: text });
+  };
   const refresh = async () => setItems((await listRecordings()).sort((a,b) => b.createdAt - a.createdAt));
   const loadModel = async (selectedModel: ModelChoice) => {
     const attempt = ++modelAttempt.current;
     setModelState({ phase: 'checking', detail: `Проверяем ${modelName(selectedModel)} на этом устройстве…` });
+    setProcessState({ phase: 'checking', title: `Проверяем ${modelName(selectedModel)}`, detail: 'Проверяем, доступна ли модель в локальном кэше…' });
     try {
       await initializeTranscriber(selectedModel, progress => {
-        if (attempt === modelAttempt.current) setModelState(progressState(progress));
+        if (attempt === modelAttempt.current) {
+          setModelState(progressState(progress));
+          setProcessState(progressViewForModel(progress, modelName(selectedModel)));
+        }
       });
-      if (attempt === modelAttempt.current) setModelState({ phase: 'ready' });
+      if (attempt === modelAttempt.current) {
+        setModelState({ phase: 'ready' });
+        setProcessState({ phase: 'ready', title: `${modelName(selectedModel)} готова`, detail: 'Можно записать голос или загрузить аудиофайл.' });
+      }
     } catch (e) {
-      if (attempt === modelAttempt.current) setModelState({ phase: 'error', detail: `Не удалось подготовить модель: ${message(e)}` });
+      if (attempt === modelAttempt.current) {
+        const detail = `Не удалось подготовить модель: ${message(e)}`;
+        setModelState({ phase: 'error', detail });
+        setProcessState({ phase: 'error', title: 'Модель не готова', detail });
+      }
     }
   };
   useEffect(() => { refresh().catch(e => setError(message(e))); return () => { stream.current?.getTracks().forEach(t => t.stop()); controller.current?.abort(); }; }, []);
   useEffect(() => { void loadModel(model); return () => { modelAttempt.current += 1; }; }, [model]);
   useEffect(() => { if (!draft?.audio) { setAudioUrl(''); return; } const url = URL.createObjectURL(draft.audio); setAudioUrl(url); return () => URL.revokeObjectURL(url); }, [draft?.audio]);
+  useEffect(() => {
+    if (!recording) return;
+    const update = () => {
+      if (recordingStartedAt.current === null) return;
+      const elapsedSeconds = (Date.now() - recordingStartedAt.current) / 1000;
+      setRecordingSeconds(elapsedSeconds);
+      setProcessState(current => current.phase === 'recording' ? { ...current, elapsedSeconds } : current);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
   const canLeave = () => !dirty || window.confirm('Есть несохранённые изменения. Отменить их?');
   const select = (item: Recording) => { if (!canLeave()) return; setSelected(item.id); setDraft(item); setDirty(false); setError(''); if (item.incomplete) setStatus('Это незавершённая запись. Доступно только сохранённое аудио; проверьте воспроизведение и при необходимости запустите распознавание повторно.'); };
   const add = async (audio: Blob, title: string) => { if (!audio.size) throw new Error('Аудиофайл пуст.'); const item: Recording = { id: uid(), title, createdAt: Date.now(), audio, segments: [] }; await saveRecording(item); await refresh(); setSelected(item.id); setDraft(item); setDirty(false); setStatus('Запись сохранена на этом устройстве'); };
   const start = async () => {
     if (modelState.phase !== 'ready') { setStatus(modelStateText(modelState, model)); return; }
+    if (emergencyRef.current) { setError('Сначала скачайте аварийное аудио; новая запись заблокирована.'); return; }
     if (starting.current || !canLeave()) return;
-    starting.current = true;
+    starting.current = true; setRequestingMicrophone(true);
     setError(''); setLiveText([]);
     let s: MediaStream | null = null;
     try {
@@ -103,89 +198,119 @@ export default function App() {
       const full = new MediaRecorder(input); recorder.current = full;
       const id = uid(); const createdAt = Date.now();
       const title = `Запись ${new Date(createdAt).toLocaleString('ru-RU')}`;
-      let segments: Segment[] = []; let item: Recording | null = null; let saveFailed = false; let audioChunkCount = 0;
-      let queue = Promise.resolve(); let writes = Promise.resolve(); let part: MediaRecorder | null = null;
-      let timer: ReturnType<typeof setTimeout> | undefined; let stopping = false;
+      let segments: Segment[] = []; let item: Recording | null = null; let saveFailed = false; let recorderFailed = false; let acceptLive = true;
+      let writes = Promise.resolve();
+      const buffer = new EmergencyAudioBuffer({ maxBytes: 16 * 1024 * 1024, loadPrefix: () => loadCommittedAudioChunks(id), save: async (sequence, blob) => {
+        const checkpoint: Recording = { id, title, createdAt, audio: new Blob(), segments: [...segments], incomplete: true };
+        try { await saveRecordingChunk(checkpoint, sequence, blob); }
+        catch { await saveRecordingChunk(checkpoint, sequence, blob); }
+      } });
+      const failStorage = (reason: string) => {
+        saveFailed = true; emergencyRef.current = true; setDirty(true);
+        setEmergency({ buffer, title, ready: false });
+        setError(`Ошибка хранения: ${reason}. Запись остановлена. Аварийное аудио находится в памяти; не закрывайте страницу.`);
+        if (full.state !== 'inactive') full.stop();
+      };
+      let liveSession: ReturnType<typeof createLiveSession> | null = null;
       const persist = () => {
         if (!item) return;
         const snapshot = { ...item, segments: [...segments] }; item = snapshot;
-        writes = writes.then(async () => { await saveRecording(snapshot); }).catch(e => { saveFailed = true; setDirty(true); setError(`Не удалось сохранить запись: ${message(e)}. Экспортируйте аудио и повторите сохранение.`); });
+        writes = writes.then(async () => { if (!saveFailed) await saveRecording(snapshot); }).catch(e => { setDirty(true); failStorage(message(e)); });
       };
-      const nextPart = () => {
-        if (stopping) return;
-        const started = (Date.now() - createdAt) / 1000;
-        const current = new MediaRecorder(input); part = current; const pieces: Blob[] = [];
-        current.ondataavailable = e => { if (e.data.size) pieces.push(e.data); };
-        current.onerror = () => setError('Ошибка записи фрагмента для распознавания; основная запись продолжается.');
-        current.onstop = () => {
-          const blob = new Blob(pieces, { type: current.mimeType || 'audio/webm' });
-          if (blob.size) {
-            queue = queue.then(async () => {
-              try {
-                const result = await transcribe(blob, { model, diarize: false, onProgress: p => setStatus(p.phase === 'transcribing' ? `Распознавание фрагмента: ${Math.round(p.progress * 100)}%` : modelStateText(progressState(p), model)) });
-                const found: Segment[] = result.segments.map(x => ({ id: uid(), text: x.text, start: x.start + started, end: x.end + started, speaker: x.speaker ?? 'Неизвестный спикер' }));
-                if (!found.length && result.text) found.push({ id: uid(), text: result.text, start: started, speaker: 'Неизвестный спикер' });
-                segments = [...segments, ...found]; setLiveText([...segments]);
-                if (item) { item = { ...item, segments: [...segments] }; setDraft(item); persist(); }
-              } catch (e) { setError(`Не удалось распознать фрагмент: ${message(e)}. Проверьте, сохранена ли аудиозапись. Если сохранена, можно выбрать Whisper и повторить распознавание.`); }
-            });
-          }
-          if (!stopping) nextPart();
-        };
-        current.start(); timer = setTimeout(() => { if (current.state !== 'inactive') current.stop(); }, 15000);
+      const processAudio = async (audio: LiveAudioSegment) => {
+        if (!acceptLive) return;
+        const started = audio.startSample / audio.sampleRate;
+          try {
+            const result = await transcribePcm(audio.samples, audio.sampleRate, { model, diarize: false, onProgress: p => { if (acceptLive) setStatus(p.phase === 'transcribing' ? `Распознавание фрагмента: ${Math.round(p.progress * 100)}%` : modelStateText(progressState(p), model)); } });
+            if (!acceptLive) return;
+            const found: Segment[] = result.segments.map(x => ({ id: uid(), text: x.text, start: x.start + started, end: x.end + started, speaker: x.speaker ?? 'Неизвестный спикер' }));
+            if (!found.length && result.text) found.push({ id: uid(), text: result.text, start: started, speaker: 'Неизвестный спикер' });
+            segments = [...segments, ...found]; setLiveText([...segments]);
+            if (item) { item = { ...item, segments: [...segments] }; setDraft(item); persist(); }
+          } catch (e) { if (acceptLive) setError(`Не удалось распознать фрагмент: ${message(e)}. Проверьте, сохранена ли аудиозапись. Если сохранена, можно выбрать Whisper и повторить распознавание.`); }
       };
       full.ondataavailable = e => {
         if (!e.data.size) return;
-        const sequence = audioChunkCount++;
+        const blob = e.data;
         item = { id, title, createdAt, audio: new Blob(), segments: [...segments], incomplete: true };
-        const checkpoint = { ...item };
         writes = writes.then(async () => {
-          try { await saveRecordingChunk(checkpoint, sequence, e.data); }
-          catch { await saveRecordingChunk(checkpoint, sequence, e.data); }
-          if (sequence === 0) await refresh();
-        }).catch(error => {
-          saveFailed = true;
-          setError(`Контрольную точку записи не удалось сохранить: ${message(error)}. Не закрывайте страницу; итоговый файл может оказаться неполным.`);
+          await buffer.appendOrRetainOverflow(blob);
+          if (buffer.status.kind !== 'healthy' && !saveFailed) failStorage(buffer.status.error?.message || 'аварийный буфер заполнен');
         });
       };
-      full.onerror = () => setError('Ошибка записи микрофона. Будут сохранены доступные данные.');
+      full.onerror = () => { recorderFailed = true; setError('Ошибка записи микрофона. Будут сохранены доступные данные.'); };
       full.onstop = () => {
-        stopping = true; if (timer) clearTimeout(timer);
-        setRecording(false); setFinishing(true);
-        const partStopped = new Promise<void>(resolve => {
-          if (!part || part.state === 'inactive') { resolve(); return; }
-          part.addEventListener('stop', () => resolve(), { once: true }); part.stop();
-        });
+        setRecording(false); recordingStartedAt.current = null; setFinishing(true);
+        setProcessState({ phase: 'saving', title: 'Завершаем запись', detail: 'Сохраняем аудио и ждём обработки оставшихся фрагментов.' });
+        const captureStopped = liveSession?.stop() ?? Promise.resolve();
         input.getTracks().forEach(t => t.stop()); stream.current = null;
-        void partStopped.then(() => queue).then(async () => {
+        void (async () => {
           await writes;
+          if (!saveFailed) {
+            const completed = await waitForLiveStop(captureStopped);
+            if (!completed) setError('Распознавание не завершилось вовремя. Аудио сохраняется; распознайте его повторно.');
+          }
+          acceptLive = false;
+          await writes;
+          if (saveFailed) { setEmergency({ buffer, title, ready: true }); return; }
           const audio = await getRecordingAudio(id);
           if (!audio.size) { setError('Запись завершена, но аудиоданные не сохранились.'); return; }
           item = { id, title, createdAt, audio, segments: [...segments], incomplete: true };
           setSelected(id); setDraft(item); setDirty(false);
-          if (!saveFailed) {
+          if (!saveFailed && !recorderFailed) {
             const finalized = { ...item, incomplete: false };
             await finalizeRecording(finalized);
             item = finalized; setDraft(finalized);
           }
-          await refresh();
-        }).catch(error => {
-          saveFailed = true;
-          setError(`Не удалось завершить сохранение: ${message(error)}. Сохранённые фрагменты могут остаться в списке как незавершённая запись.`);
+          await refresh().catch(error => setError(`Запись завершена, но список не обновлён: ${message(error)}`));
+        })().catch(error => {
+          failStorage(message(error));
+          setEmergency({ buffer, title, ready: true });
         }).finally(() => {
           setFinishing(false);
-          setStatus(!item ? 'Запись завершена, аудио не получено.' : saveFailed ? 'Запись завершена не полностью. Откройте незавершённую запись и экспортируйте доступное аудио.' : 'Запись сохранена на устройстве. Проверьте распознанный текст.');
+          recordingGuard.current = false;
+          setStatus(saveFailed ? 'Запись не сохранена полностью. Скачайте аварийное аудио до закрытия страницы.' : !item?.audio.size ? 'Запись завершена, аудио не получено.' : recorderFailed ? 'Ошибка записи: сохранено только доступное аудио. Проверьте его.' : 'Запись сохранена на устройстве. Проверьте распознанный текст.');
         });
       };
-      full.start(1000); setRecording(true);
-      try { nextPart(); } catch (e) { setError(`Не удалось запустить распознавание: ${message(e)}. Основная запись продолжается.`); }
+      recordingStartedAt.current = Date.now(); full.start(1000); recordingGuard.current = true; setRecording(true);
       setStatus('Идёт запись. Первый фрагмент будет передан на распознавание примерно через 15 секунд; аудио сохраняется на этом устройстве.');
-    } catch (e) { s?.getTracks().forEach(t => t.stop()); setError(message(e)); } finally { starting.current = false; }
+      liveSession = createLiveSession(emit => startLiveCapture(input, emit), processAudio,
+        () => setError('Распознавание не успевает: часть фрагментов пропущена. Полное аудио сохраняется; запустите распознавание повторно после записи.'),
+        e => setError(`Ошибка обработки звука: ${message(e)}. Основная запись сохраняется.`));
+    } catch (e) { s?.getTracks().forEach(t => t.stop()); setError(message(e)); } finally { starting.current = false; setRequestingMicrophone(false); }
   };
-  const save = async () => { if (!draft) return; setError(''); try { const saved = await draftSaveGuard.save(draft, async snapshot => { await saveRecording(snapshot); if (!snapshot.audio.size) await clearRecordingChunks(snapshot.id); await refresh(); }); if (saved) { setDirty(false); setStatus('Изменения сохранены'); } else { setDirty(true); setStatus('Во время сохранения появились новые изменения. Нажмите «Сохранить» ещё раз.'); } } catch(e) { setError(`Не удалось сохранить: ${message(e)}`); } };
-  const remove = async () => { if (!draft || !window.confirm(`Удалить «${draft.title}» вместе с аудио и текстом? Это действие нельзя отменить.`)) return; try { await deleteRecording(draft.id); setDraft(null); setSelected(null); setDirty(false); await refresh(); setStatus('Запись удалена'); } catch(e) { setError(message(e)); } };
+  const save = async () => { if (emergencyRef.current) { setError('Сохранение заблокировано до завершения аварийного экспорта.'); return; } if (!draft) return; setError(''); try { const saved = await draftSaveGuard.save(draft, async snapshot => { if (!snapshot.audio.size) await deleteRecordingAudio(snapshot); else await saveRecording(snapshot); await refresh(); }); if (saved) { setDirty(false); setStatus('Изменения сохранены'); } else { setDirty(true); setStatus('Во время сохранения появились новые изменения. Нажмите «Сохранить» ещё раз.'); } } catch(e) { setError(`Не удалось сохранить: ${message(e)}`); } };
+  const remove = async () => { if (emergencyRef.current) { setError('Удаление заблокировано до завершения аварийного экспорта.'); return; } if (!draft || !window.confirm(`Удалить «${draft.title}» вместе с аудио и текстом? Это действие нельзя отменить.`)) return; try { await deleteRecording(draft.id); setDraft(null); setSelected(null); setDirty(false); await refresh(); setStatus('Запись удалена'); } catch(e) { setError(message(e)); } };
   const run = async () => { if (!draft || busy || !draft.audio.size || modelState.phase !== 'ready') return; if (draft.segments.length && !window.confirm('Заменить текущий текст результатом распознавания?')) return; setError(''); setBusy(true); const abort = new AbortController(); controller.current = abort; try { const result = await transcribe(draft.audio, { model, signal: abort.signal, onProgress: p => setStatus(p.phase === 'transcribing' ? `Распознавание: ${Math.round(p.progress * 100)}%` : modelStateText(progressState(p), model)) }); const segments: Segment[] = result.segments.map(s => ({ id: uid(), text: s.text, start: s.start, end: s.end, speaker: s.speaker ?? 'Неизвестный спикер' })); if (!segments.length && result.text) segments.push({ id: uid(), text: result.text, speaker: 'Неизвестный спикер' }); setDraft({ ...draft, segments }); markDraftDirty(); setStatus(result.diarization === 'unavailable' ? 'Распознавание завершено. Автоматическое разделение спикеров недоступно; имена можно указать вручную. Сохраните изменения.' : 'Распознавание завершено. Сохраните изменения.'); } catch(e) { setError(abort.signal.aborted ? 'Распознавание отменено.' : `Ошибка распознавания: ${message(e)}. Можно выбрать Whisper и повторить; текущий текст не изменён.`); } finally { controller.current = null; setBusy(false); } };
+  const exportCurrentProject = async () => {
+    if (!draft) return;
+    setProcessState({ phase: 'saving', title: 'Подготавливаем файл проекта' });
+    try {
+      const json = await exportProject(draft);
+      download(new Blob([json], { type: 'application/json' }), `${draft.title || 'project'}.psixotim.json`);
+      setProcessState({ phase: 'attention', title: 'Браузеру передан файл проекта', detail: 'Проверьте загрузки браузера и сохраните файл в нужной папке.' });
+    } catch (e) { setError(message(e)); setProcessState({ phase: 'error', title: 'Не удалось подготовить проект', detail: message(e) }); }
+  };
+  const importProjectFile = async (file: File) => {
+    if (file.size > MAX_ARCHIVE_CHARS * 4) throw new Error('Файл проекта слишком большой.');
+    setProcessState({ phase: 'saving', title: 'Импортируем проект', detail: 'Проверяем файл и сохраняем отдельную копию.' });
+    try {
+      const item = await importProject(await file.text());
+      await refresh(); setSelected(item.id); setDraft(item); setDirty(false);
+      setProcessState({ phase: 'done', title: 'Проект импортирован как новая запись' });
+    } catch (e) { setProcessState({ phase: 'error', title: 'Не удалось импортировать проект', detail: message(e) }); throw e; }
+  };
+  const renameMatchingSpeaker = (segment: Segment) => {
+    if (!draft) return;
+    const name = window.prompt(`Новое имя для всех фрагментов «${segment.speaker}»:`, segment.speaker);
+    if (name === null) return;
+    if (!name.trim()) { setError('Имя спикера не может быть пустым.'); return; }
+    setDraft({ ...draft, segments: renameSpeaker(draft.segments, segment.id, name.trim(), 'all') });
+    markDraftDirty();
+    setStatus('Имя изменено во всех совпадающих фрагментах. Сохраните изменения.');
+  };
   const updateSegment = (id: string, patch: Partial<Segment>) => { if (!draft) return; setDraft({ ...draft, segments: draft.segments.map(s => s.id === id ? { ...s, ...patch } : s) }); markDraftDirty(); };
-  return <div className="layout"><aside className="sidebar"><div className="brand"><span className="brandicon">◉</span><div><strong>Локально</strong><small>Расшифровка аудио</small></div></div><div className="sidehead"><span>МОИ ЗАПИСИ</span><span>{items.length}</span></div><nav aria-label="Записи">{items.length === 0 && <p className="empty-side">Здесь появятся ваши записи</p>}{items.map(item => <button key={item.id} className={`item ${selected === item.id ? 'active' : ''}`} disabled={busy || recording || finishing} onClick={() => select(item)}><span className="itemicon">♫</span><span><b>{item.title}{item.incomplete ? ' · запись прервана' : ''}</b><small>{new Date(item.createdAt).toLocaleString('ru-RU')}</small></span></button>)}</nav><div className="privacy">🔒 Данные хранятся в браузере на этом устройстве</div></aside><main><header><div><p className="eyebrow">ВАШЕ РАБОЧЕЕ ПРОСТРАНСТВО</p><h1>Расшифровка аудио</h1><p className="muted">Записывайте, редактируйте и сохраняйте текст локально.</p></div><span className="localbadge">● На устройстве · Сборка {BUILD_NUMBER}</span></header><section className={`model-status ${modelState.phase}`} data-model-state={modelState.phase} role="status" aria-live="polite"><div className="model-status-mark" aria-hidden="true">{modelState.phase === 'ready' ? '✓' : modelState.phase === 'error' ? '!' : '◌'}</div><div className="model-status-copy"><p className="eyebrow">ПОДГОТОВКА РАСПОЗНАВАНИЯ</p><strong>{modelStateText(modelState, model)}</strong><small>Модель загружается и запускается на этом устройстве. Первый файл модели GigaAM — около 225 МБ для загрузки; это не оценка потребления оперативной памяти. Кэш браузера может быть очищен.</small></div>{modelState.phase === 'downloading' && modelState.total ? <progress aria-label="Загрузка модели" max={modelState.total} value={modelState.loaded || 0}/> : modelState.phase !== 'ready' && modelState.phase !== 'error' ? <span className="model-spinner" aria-hidden="true"/> : null}{modelState.phase === 'error' && <button className="secondary" onClick={() => void loadModel(model)}>Повторить</button>}</section><section className="capture"><div><label>Модель распознавания <select aria-label="Модель распознавания" value={model} disabled={busy || recording || finishing} onChange={e => setModel(e.target.value as ModelChoice)}><option value="gigaam-v3-ctc">GigaAM v3 CTC (по умолчанию)</option><option value="Xenova/whisper-small">Whisper small (запасной вариант)</option></select></label><p className="muted">{model === DEFAULT_MODEL ? "GigaAM: без автоматической пунктуации и разделения спикеров. При ошибке выберите Whisper вручную; автоматического переключения нет." : "Whisper: разделение спикеров может быть недоступно. При записи по фрагментам имена спикеров могут не совпадать."} Модель загружается из сети; аудио обрабатывается в браузере.</p><h2>Новая запись</h2><p className="muted">Запишите голос или выберите аудиофайл</p></div><div className="actions"><button className={recording ? 'danger primary' : 'primary'} disabled={busy || finishing || (!recording && modelState.phase !== 'ready')} onClick={() => recording ? recorder.current?.stop() : void start()}>{recording ? '■  Остановить' : '●  Записать'}</button><label className={`button secondary ${recording || busy || finishing ? 'disabled' : ''}`}>↑  Загрузить файл<input type="file" accept="audio/*,video/*" disabled={recording || busy || finishing} onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (!file || !canLeave()) return; setError(''); void add(file, file.name).catch(err => setError(message(err))); }}/></label></div></section>{recording && stream.current && <MicrophoneMonitor input={stream.current}/>} {status && <div role="status" className="notice">{status}</div>}{error && <div role="alert" className="error">{error}</div>}{(recording || finishing) && <section className="editor"><h2>Распознавание во время записи</h2><p className="muted">Фрагменты обрабатываются последовательно; скорость зависит от устройства. Аудио записывается независимо.</p>{liveText.length ? liveText.map(segment => <p key={segment.id}>{stamp(segment.start)} {segment.text}</p>) : <p>Ожидание результата распознавания…</p>}</section>}{!draft ? <section className="blank"><div className="blankicon">♫</div><h2>Всё начинается с записи</h2><p>Создайте запись или загрузите файл, чтобы приступить к работе.</p></section> : <section className="editor"><div className="editorhead"><div><p className="eyebrow">ЗАПИСЬ</p><label className="sr-only" htmlFor="title">Название записи</label><input id="title" className="title" value={draft.title} disabled={busy} onChange={e => { setDraft({ ...draft, title: e.target.value }); markDraftDirty(); }}/><p className="muted">{new Date(draft.createdAt).toLocaleString('ru-RU')} · {dirty ? 'Есть несохранённые изменения' : 'Сохранено на устройстве'}</p></div><button className="textdanger" disabled={busy || recording || finishing} onClick={() => void remove()}>Удалить запись</button></div>{draft.audio.size ? <audio controls src={audioUrl || undefined} preload="metadata">Ваш браузер не поддерживает воспроизведение аудио.</audio> : <p className="muted">Аудио удалено</p>}
-<div className="actions"><button className="textdanger" disabled={busy || recording || finishing || !draft.audio.size} onClick={() => { if (window.confirm('Удалить аудио? Текст останется. Сохраните изменения.')) { setDraft({ ...draft, audio: new Blob() }); markDraftDirty(); } }}>Удалить аудио</button><button className="textdanger" disabled={busy || recording || finishing || !draft.segments.length} onClick={() => { if (window.confirm('Удалить весь текст? Аудио останется. Сохраните изменения.')) { setDraft({ ...draft, segments: [] }); markDraftDirty(); } }}>Удалить текст</button></div><div className="transcripthead"><div><h2>Транскрипция</h2><p className="muted">Текст и имена спикеров можно редактировать вручную</p></div><div className="actions">{busy ? <button className="secondary" onClick={() => controller.current?.abort()}>Отменить</button> : <button className="secondary" disabled={recording || finishing || !draft.audio.size || modelState.phase !== 'ready'} onClick={() => void run()}>✦ Распознать</button>}</div></div>{draft.segments.length === 0 ? <div className="textempty">Текста пока нет. Запустите распознавание или добавьте фрагмент вручную.</div> : draft.segments.map((seg, i) => <div className="segment" key={seg.id}><div className="segmentmeta"><label>Спикер <input aria-label={`Спикер фрагмента ${i+1}`} disabled={busy || recording || finishing} value={seg.speaker} onChange={e => updateSegment(seg.id, { speaker: e.target.value })}/></label><span>{stamp(seg.start)}{seg.end != null ? ` — ${stamp(seg.end)}` : ''}</span><button className="delete-segment" disabled={busy || recording || finishing} onClick={() => { setDraft({ ...draft, segments: draft.segments.filter(s => s.id !== seg.id) }); markDraftDirty(); }} aria-label={`Удалить фрагмент ${i+1}`}>×</button></div><textarea aria-label={`Текст фрагмента ${i+1}`} disabled={busy || recording || finishing} value={seg.text} onChange={e => updateSegment(seg.id, { text: e.target.value })}/></div>)}<div className="footeractions"><button className="secondary" disabled={busy || recording || finishing} onClick={() => { setDraft({ ...draft, segments: [...draft.segments, { id: uid(), speaker: 'Спикер 1', text: '' }] }); markDraftDirty(); }}>＋ Добавить фрагмент</button><div className="actions"><button className="secondary" onClick={() => download(new Blob([draft.segments.map(s => `${s.speaker}${s.start != null ? ` [${stamp(s.start)}]` : ''}: ${s.text}`).join('\n\n')], { type: 'text/plain;charset=utf-8' }), `${draft.title || 'transcript'}.txt`)}>↓ Экспорт текста</button><button className="secondary" disabled={!draft.audio.size} onClick={() => download(draft.audio, draft.title || 'audio')}>↓ Аудио</button><button className="primary" disabled={!dirty || busy || recording || finishing} onClick={() => void save()}>Сохранить</button></div></div></section>}<p className="footnote">Удаление данных браузера может удалить записи. Экспортируйте важные файлы.</p></main></div>;
+  const emergencyPanel = emergency && <section role="alert"><h2>Аварийное аудио не сохранено полностью</h2><p>Часть записи находится только в памяти и исчезнет при закрытии или перезагрузке. Скачайте файл и проверьте его воспроизведение и загрузку. Если сохранённый префикс недоступен или повреждён, полный экспорт будет отменён.</p><button disabled={!emergency.ready} onClick={() => void (async () => { try { const audio = await emergency.buffer.export(); download(audio, `${emergency.title}.webm`); setError('Файл передан браузеру. Проверьте загрузку и воспроизведение; память будет потеряна при закрытии.'); } catch (e) { setError(`Не удалось экспортировать полное аудио: ${message(e)}. Не закрывайте страницу.`); } })()}>Скачать аварийное аудио</button><button disabled={!emergency.ready} onClick={() => { if (window.confirm('Убедитесь, что файл скачан и воспроизводится. Отказаться от аварийной копии в памяти?')) { emergencyRef.current = false; setEmergency(null); } }}>Отказаться от копии в памяти</button></section>;
+  return <div className="layout"><aside className="sidebar"><div className="brand"><img className="brand-logo" src={`${import.meta.env.BASE_URL}psixotim-logo.svg`} alt="PsixoTim"/><small>Локальная расшифровка</small></div><div className="sidehead"><span>МОИ ЗАПИСИ</span><span>{items.length}</span></div><nav aria-label="Записи">{items.length === 0 && <p className="empty-side">Здесь появятся ваши записи</p>}{items.map(item => <button key={item.id} className={`item ${selected === item.id ? 'active' : ''}`} disabled={busy || recording || finishing || requestingMicrophone} onClick={() => select(item)}><span className="itemicon">♫</span><span><b>{item.title}{item.incomplete ? ' · запись прервана' : ''}</b><small>{new Date(item.createdAt).toLocaleString('ru-RU')}</small></span></button>)}</nav><div className="privacy">🔒 Данные хранятся в браузере на этом устройстве</div></aside><main>{emergencyPanel}<header><div><p className="eyebrow">ВАШЕ РАБОЧЕЕ ПРОСТРАНСТВО</p><h1>Расшифровка аудио</h1><p className="muted">Записывайте, редактируйте и сохраняйте текст локально.</p></div><span className="localbadge">● На устройстве · Сборка {BUILD_NUMBER}</span></header><ProcessProgress state={processState} onRetry={modelState.phase === 'error' ? () => void loadModel(model) : undefined}/><details className="model-help"><summary>О модели и хранении</summary><p>Модель загружается из сети и запускается на этом устройстве. GigaAM загружает около 225 МБ — это объём загрузки, не оценка оперативной памяти; браузер может очистить кэш. Аудио и текст сохраняются в браузерном хранилище этого устройства.</p></details><section className="capture"><div><label>Модель распознавания <select aria-label="Модель распознавания" value={model} disabled={busy || recording || finishing || requestingMicrophone} onChange={e => setModel(e.target.value as ModelChoice)}><option value="gigaam-v3-ctc">GigaAM v3 CTC (по умолчанию)</option><option value="Xenova/whisper-small">Whisper small (запасной вариант)</option></select></label><p className="muted">{model === DEFAULT_MODEL ? "GigaAM: без автоматической пунктуации и разделения спикеров. При ошибке выберите Whisper вручную; автоматического переключения нет." : "Whisper: разделение спикеров может быть недоступно. При записи по фрагментам имена спикеров могут не совпадать."} Модель загружается из сети; аудио обрабатывается в браузере.</p><h2>Новая запись</h2><p className="muted">Запишите голос или выберите аудиофайл</p></div><div className="actions"><button className={recording ? 'danger primary' : 'primary'} disabled={busy || finishing || requestingMicrophone || (!recording && modelState.phase !== 'ready')} onClick={() => { if (!recording) { void start(); return; } const current = recorder.current; if (current?.state === 'recording') { setFinishing(true); current.stop(); } }}>{recording ? '■  Остановить' : '●  Записать'}</button><label className={`button secondary ${recording || busy || finishing || requestingMicrophone ? 'disabled' : ''}`}>↑  Загрузить файл<input type="file" accept="audio/*,video/*" disabled={recording || busy || finishing || requestingMicrophone} onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (!file || !canLeave()) return; setError(''); void add(file, file.name).catch(err => setError(message(err))); }}/></label><label className={`button secondary ${recording || busy || finishing || requestingMicrophone ? 'disabled' : ''}`}>↥ Открыть проект<input type="file" accept=".json,application/json" disabled={recording || busy || finishing || requestingMicrophone} onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (!file || !canLeave()) return; setError(''); void importProjectFile(file).catch(err => setError(message(err))); }}/></label></div></section>{recording && <div className="recording-clock" aria-label="Время записи">● Запись <time>{formatElapsed(recordingSeconds)}</time></div>}{recording && stream.current && <MicrophoneMonitor input={stream.current}/>}{error && <div role="alert" className="error">{error}</div>}{(recording || finishing) && <section className="editor"><h2>Распознавание во время записи</h2><p className="muted">Фрагменты обрабатываются последовательно; скорость зависит от устройства. Аудио записывается независимо.</p>{liveText.length ? liveText.map(segment => <p key={segment.id}>{stamp(segment.start)} {segment.text}</p>) : <p>Ожидание результата распознавания…</p>}</section>}{!draft ? <section className="blank"><div className="blankicon">♫</div><h2>Всё начинается с записи</h2><p>Создайте запись или загрузите файл, чтобы приступить к работе.</p></section> : <section className="editor"><div className="editorhead"><div><p className="eyebrow">ЗАПИСЬ</p><label className="sr-only" htmlFor="title">Название записи</label><input id="title" className="title" value={draft.title} disabled={busy || recording || finishing || requestingMicrophone} onChange={e => { setDraft({ ...draft, title: e.target.value }); markDraftDirty(); }}/><p className="muted">{new Date(draft.createdAt).toLocaleString('ru-RU')} · {dirty ? 'Есть несохранённые изменения' : 'Сохранено на устройстве'}</p></div><button className="textdanger" disabled={busy || recording || finishing || requestingMicrophone} onClick={() => void remove()}>Удалить запись</button></div>{draft.audio.size ? <audio controls src={audioUrl || undefined} preload="metadata">Ваш браузер не поддерживает воспроизведение аудио.</audio> : <p className="muted">Аудио удалено</p>}
+<div className="actions"><button className="textdanger" disabled={busy || recording || finishing || requestingMicrophone || !draft.audio.size} onClick={() => { if (window.confirm('Удалить аудио? Текст останется. Сохраните изменения.')) { setDraft({ ...draft, audio: new Blob() }); markDraftDirty(); } }}>Удалить аудио</button><button className="textdanger" disabled={busy || recording || finishing || requestingMicrophone || !draft.segments.length} onClick={() => { if (window.confirm('Удалить весь текст? Аудио останется. Сохраните изменения.')) { setDraft({ ...draft, segments: [] }); markDraftDirty(); } }}>Удалить текст</button></div><div className="transcripthead"><div><h2>Транскрипция</h2><p className="muted">Текст и имена спикеров можно редактировать вручную</p></div><div className="actions">{busy ? <button className="secondary" onClick={() => controller.current?.abort()}>Отменить</button> : <button className="secondary" disabled={recording || finishing || requestingMicrophone || !draft.audio.size || modelState.phase !== 'ready'} onClick={() => void run()}>✦ Распознать</button>}</div></div>{draft.segments.length === 0 ? <div className="textempty">Текста пока нет. Запустите распознавание или добавьте фрагмент вручную.</div> : draft.segments.map((seg, i) => <div className="segment" key={seg.id}><div className="segmentmeta"><label>Спикер <input aria-label={`Спикер фрагмента ${i+1}`} disabled={busy || recording || finishing || requestingMicrophone} value={seg.speaker} onChange={e => updateSegment(seg.id, { speaker: e.target.value })}/></label><button className="secondary rename-speaker" disabled={busy || recording || finishing || requestingMicrophone} onClick={() => renameMatchingSpeaker(seg)} aria-label={`Переименовать все фрагменты спикера ${seg.speaker}`}>Переименовать все</button><span>{stamp(seg.start)}{seg.end != null ? ` — ${stamp(seg.end)}` : ''}</span><button className="delete-segment" disabled={busy || recording || finishing || requestingMicrophone} onClick={() => { setDraft({ ...draft, segments: draft.segments.filter(s => s.id !== seg.id) }); markDraftDirty(); }} aria-label={`Удалить фрагмент ${i+1}`}>×</button></div><textarea aria-label={`Текст фрагмента ${i+1}`} disabled={busy || recording || finishing || requestingMicrophone} value={seg.text} onChange={e => updateSegment(seg.id, { text: e.target.value })}/></div>)}<div className="footeractions"><button className="secondary" disabled={busy || recording || finishing || requestingMicrophone} onClick={() => { setDraft({ ...draft, segments: [...draft.segments, { id: uid(), speaker: 'Спикер 1', text: '' }] }); markDraftDirty(); }}>＋ Добавить фрагмент</button><div className="actions"><button className="secondary" onClick={() => download(new Blob([draft.segments.map(s => `${s.speaker}${s.start != null ? ` [${stamp(s.start)}]` : ''}: ${s.text}`).join('\n\n')], { type: 'text/plain;charset=utf-8' }), `${draft.title || 'transcript'}.txt`)}>↓ Экспорт текста</button><button className="secondary" disabled={busy || recording || finishing || requestingMicrophone} onClick={() => void exportCurrentProject()}>↓ Сохранить проект в файл</button><button className="secondary" disabled={!draft.audio.size} onClick={() => download(draft.audio, draft.title || 'audio')}>↓ Аудио</button><button className="primary" disabled={!dirty || busy || recording || finishing || requestingMicrophone} onClick={() => void save()}>Сохранить</button></div></div></section>}<p className="footnote">Удаление данных браузера может удалить записи. Экспортируйте важные файлы.</p></main></div>;
 }

@@ -40,6 +40,24 @@ export function initializeTranscriber(model: ModelChoice = DEFAULT_MODEL, onProg
   return client.initialize(model, onProgress);
 }
 
+/** Resample captured mono PCM to the 16 kHz format expected by the worker. */
+export async function transcribePcm(samples: Float32Array, sampleRate: number, options: TranscriptionOptions = {}): Promise<TranscriptionResult> {
+  if (!samples.length || !Number.isFinite(sampleRate) || sampleRate <= 0) throw new Error('Invalid PCM audio');
+  if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  await client.initialize(options.model ?? DEFAULT_MODEL, options.onProgress);
+  let audio: Float32Array = samples;
+  if (sampleRate !== 16000) {
+    const offline = new OfflineAudioContext(1, Math.ceil(samples.length * 16000 / sampleRate), 16000);
+    const buffer = offline.createBuffer(1, samples.length, sampleRate);
+    buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+    const source = offline.createBufferSource();
+    source.buffer = buffer; source.connect(offline.destination); source.start();
+    audio = (await offline.startRendering()).getChannelData(0).slice();
+  }
+  if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return client.transcribe(audio, options);
+}
+
 /** Decode audio and reuse the initialized model runtime in a persistent worker. */
 export async function transcribe(file: Blob, options: TranscriptionOptions = {}): Promise<TranscriptionResult> {
   if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');

@@ -1,8 +1,49 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import 'fake-indexeddb/auto';
-import { clearRecordingChunks, finalizeRecording, getRecordingAudio, saveRecording, saveRecordingChunk, listRecordings, deleteRecording } from './storage';
+import { clearRecordingChunks, deleteRecordingAudio, finalizeRecording, getRecordingAudio, saveRecording, saveRecordingChunk, listRecordings, deleteRecording } from './storage';
 
 describe('local storage', () => {
+  it('rejects a blocked database open and closes a late success', async () => {
+    const request = {} as IDBOpenDBRequest;
+    const close = vi.fn();
+    const open = vi.spyOn(indexedDB, 'open').mockReturnValue(request);
+    try {
+      const result = listRecordings();
+      const assertion = expect(result).rejects.toThrow();
+      request.onblocked!.call(request, new Event('blocked') as IDBVersionChangeEvent);
+      await assertion;
+      Object.defineProperty(request, 'result', { value: { close } });
+      request.onsuccess!.call(request, new Event('success'));
+      expect(close).toHaveBeenCalledOnce();
+    } finally { open.mockRestore(); }
+  }, 1000);
+
+  it('times out a stalled database open and closes a late success', async () => {
+    vi.useFakeTimers();
+    const request = {} as IDBOpenDBRequest;
+    const close = vi.fn();
+    const open = vi.spyOn(indexedDB, 'open').mockReturnValue(request);
+    try {
+      const result = listRecordings();
+      const assertion = expect(result).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(30000);
+      await assertion;
+      Object.defineProperty(request, 'result', { value: { close } });
+      request.onsuccess!.call(request, new Event('success'));
+      expect(close).toHaveBeenCalledOnce();
+    } finally { open.mockRestore(); vi.useRealTimers(); }
+  });
+  it('rejects gaps without finalizing or deleting chunks', async () => {
+    const active = { id: 'gap-check', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['a']));
+    await saveRecordingChunk(active, 2, new Blob(['b']));
+    await expect(getRecordingAudio(active.id)).rejects.toThrow();
+    await expect(finalizeRecording({ ...active, audio: new Blob(['ab']) })).rejects.toThrow();
+    expect((await listRecordings()).find(x => x.id === active.id)?.incomplete).toBe(true);
+    await saveRecordingChunk(active, 1, new Blob(['c']));
+    expect(await (await getRecordingAudio(active.id)).text()).toBe('acb');
+    await deleteRecording(active.id);
+  });
   it('saves, loads, updates and independently deletes recordings', async () => {
     const a = { id: 'a', title: 'One', createdAt: 1, audio: new Blob(['audio'], {type:'audio/webm'}), segments: [] };
     const b = { ...a, id: 'b', title: 'Two' };
@@ -25,6 +66,80 @@ describe('local storage', () => {
     expect(recovered?.segments).toEqual([]);
   });
 
+  it('rolls back a failed chunk transaction and preserves earlier audio', async () => {
+    const active = { id: 'abort-chunk', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['safe']));
+    const original = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+      const request = key === undefined ? original.call(this, value) : original.call(this, value, key);
+      if (this.name === 'recordingChunks') this.transaction.abort();
+      return request;
+    });
+    try {
+      await expect(saveRecordingChunk({ ...active, title: 'not committed' }, 1, new Blob(['lost']))).rejects.toThrow();
+    } finally { spy.mockRestore(); }
+    expect(await (await getRecordingAudio(active.id)).text()).toBe('safe');
+    expect((await listRecordings()).find(x => x.id === active.id)?.title).toBe('Active');
+  });
+
+  it('rejects an incomplete snapshot that arrives after finalization', async () => {
+    const active = { id: 'late-snapshot', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['durable']));
+    await finalizeRecording({ ...active, audio: new Blob(['durable']) });
+    await expect(saveRecording(active)).rejects.toThrow();
+    expect(await (await listRecordings()).find(x => x.id === active.id)!.audio.text()).toBe('durable');
+  });
+
+  it('rejects a chunk arriving after finalization without changing audio or metadata', async () => {
+    const active = { id: 'late-chunk', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['durable']));
+    await finalizeRecording({ ...active, title: 'Final', audio: new Blob(['durable']) });
+    await expect(saveRecordingChunk(active, 1, new Blob(['late']))).rejects.toThrow();
+    const saved = (await listRecordings()).find(x => x.id === active.id)!;
+    expect(saved.title).toBe('Final');
+    expect(saved.incomplete).toBe(false);
+    expect(await saved.audio.text()).toBe('durable');
+    expect((await getRecordingAudio(active.id)).size).toBe(0);
+  });
+
+  it('atomically removes audio and chunks while saving text changes', async () => {
+    const active = { id: 'delete-audio', title: 'Old', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['chunk']));
+    await deleteRecordingAudio({ ...active, title: 'Edited', segments: [{ id: 's', speaker: 'A', text: 'kept' }] });
+    const saved = (await listRecordings()).find(x => x.id === active.id)!;
+    expect(saved.title).toBe('Edited');
+    expect(saved.segments[0].text).toBe('kept');
+    expect(saved.audio.size).toBe(0);
+    expect((await getRecordingAudio(active.id)).size).toBe(0);
+  });
+
+  it('rolls back deletion of audio and metadata when chunk deletion aborts', async () => {
+    const active = { id: 'abort-audio-delete', title: 'Original', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['safe']));
+    const original = IDBObjectStore.prototype.delete;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (this: IDBObjectStore, key: IDBValidKey | IDBKeyRange) {
+      const request = original.call(this, key);
+      if (this.name === 'recordingChunks') this.transaction.abort();
+      return request;
+    });
+    try {
+      await expect(deleteRecordingAudio({ ...active, title: 'Changed' })).rejects.toThrow();
+    } finally { spy.mockRestore(); }
+    const saved = (await listRecordings()).find(x => x.id === active.id)!;
+    expect(saved.title).toBe('Original');
+    expect(await saved.audio.text()).toBe('safe');
+    expect(await (await getRecordingAudio(active.id)).text()).toBe('safe');
+  });
+
+  it('refuses a stale final snapshot without deleting saved chunks', async () => {
+    const active = { id: 'stale-final', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['first']));
+    await saveRecordingChunk(active, 1, new Blob(['second']));
+    await expect(finalizeRecording({ ...active, audio: new Blob(['first']) })).rejects.toThrow();
+    expect(await (await getRecordingAudio(active.id)).text()).toBe('firstsecond');
+    expect((await listRecordings()).find(x => x.id === active.id)?.incomplete).toBe(true);
+  });
+
   it('stores chunks incrementally, restores their order, and atomically finalizes without losing legacy records', async () => {
     const legacy = { id: 'legacy', title: 'Old', createdAt: 1, audio: new Blob(['old audio'], { type: 'audio/webm' }), segments: [] };
     const active = { id: 'chunked', title: 'Chunked', createdAt: 2, audio: new Blob(), segments: [], incomplete: true };
@@ -43,8 +158,9 @@ describe('local storage', () => {
     expect(all.find(x => x.id === active.id)?.incomplete).toBe(false);
     expect(all.find(x => x.id === legacy.id)?.audio.size).toBe(9);
 
-    await saveRecordingChunk({ ...active, audio: new Blob() }, 0, new Blob(['remove me']));
-    await clearRecordingChunks(active.id);
-    expect((await getRecordingAudio(active.id)).size).toBe(0);
+    const disposable = { ...active, id: 'chunk-clear' };
+    await saveRecordingChunk(disposable, 0, new Blob(['remove me']));
+    await clearRecordingChunks(disposable.id);
+    expect((await getRecordingAudio(disposable.id)).size).toBe(0);
   });
 });

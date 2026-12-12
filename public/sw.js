@@ -1,4 +1,5 @@
-const CACHE = 'local-transcriber-v3';
+// Change this cache name for every service worker release; never reuse an active cache.
+const CACHE = 'local-transcriber-v4';
 const BASE = self.registration.scope;
 const url = path => new URL(path, BASE).href;
 self.addEventListener('install', event => {
@@ -14,7 +15,9 @@ self.addEventListener('install', event => {
   })());
 });
 self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('local-transcriber-') && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+  // Keep prior release caches: already-open tabs can still request their hashed assets.
+  // CacheStorage is browser-managed and may be evicted under storage pressure.
+  event.waitUntil(self.clients.claim());
 });
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET' || !event.request.url.startsWith(BASE)) return;
@@ -22,6 +25,14 @@ self.addEventListener('fetch', event => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(event.request);
     if (cached) return cached;
+    if (new URL(event.request.url).pathname.includes('/assets/')) {
+      for (const name of await caches.keys()) {
+        if (name === CACHE || !name.startsWith('local-transcriber-')) continue;
+        const previous = await caches.open(name);
+        const oldAsset = await previous.match(event.request);
+        if (oldAsset) return oldAsset;
+      }
+    }
     try {
       const response = await fetch(event.request);
       if (response.ok) event.waitUntil(cache.put(event.request, response.clone()));

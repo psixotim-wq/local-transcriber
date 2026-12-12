@@ -2,25 +2,50 @@ export interface Segment { id: string; speaker: string; text: string; start?: nu
 export interface Recording { id: string; title: string; createdAt: number; audio: Blob; segments: Segment[]; /** True only while audio capture has not been finalized. */ incomplete?: boolean }
 const db = () => new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open('local-transcriber', 2);
+  let settled = false;
+  const fail = (error: Error | DOMException) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    reject(error);
+  };
+  const timer = setTimeout(() => fail(new Error('Превышено время открытия IndexedDB')), 10000);
+  request.onblocked = () => fail(new Error('Открытие IndexedDB заблокировано другим подключением'));
   request.onupgradeneeded = () => {
     const database = request.result;
     if (!database.objectStoreNames.contains('recordings')) database.createObjectStore('recordings', { keyPath: 'id' });
     if (!database.objectStoreNames.contains('recordingChunks')) database.createObjectStore('recordingChunks', { keyPath: ['recordingId', 'sequence'] });
   };
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
+  request.onsuccess = () => {
+    if (settled) { request.result.close(); return; }
+    settled = true;
+    clearTimeout(timer);
+    resolve(request.result);
+  };
+  request.onerror = () => fail(request.error ?? new Error('Не удалось открыть IndexedDB'));
 });
-async function transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+export async function saveRecording(recording: Recording): Promise<IDBValidKey> {
   const database = await db();
   return new Promise((resolve, reject) => {
-    const tx = database.transaction('recordings', mode);
-    const request = operation(tx.objectStore('recordings'));
-    tx.oncomplete = () => { database.close(); resolve(request.result); };
+    const tx = database.transaction('recordings', 'readwrite');
+    const store = tx.objectStore('recordings');
+    const existing = store.get(recording.id);
+    let result: IDBValidKey;
+    let validationError: Error | undefined;
+    existing.onsuccess = () => {
+      if (recording.incomplete && existing.result?.incomplete === false) {
+        validationError = new Error('Нельзя заменить завершённую запись устаревшим снимком');
+        tx.abort();
+        return;
+      }
+      const request = store.put(recording);
+      request.onsuccess = () => { result = request.result; };
+    };
+    tx.oncomplete = () => { database.close(); resolve(result); };
     tx.onerror = () => { database.close(); reject(tx.error); };
-    tx.onabort = () => { database.close(); reject(tx.error ?? new Error('Транзакция отменена')); };
+    tx.onabort = () => { database.close(); reject(validationError ?? tx.error ?? new Error('Транзакция отменена')); };
   });
 }
-export const saveRecording = (recording: Recording) => transaction('readwrite', store => store.put(recording));
 export async function listRecordings(): Promise<Recording[]> {
   const database = await db();
   return new Promise((resolve, reject) => {
@@ -47,15 +72,29 @@ export async function listRecordings(): Promise<Recording[]> {
 
 type StoredChunk = { recordingId: string; sequence: number; blob: Blob };
 
+function hasChunkGap(chunks: StoredChunk[]): boolean {
+  return chunks.some((chunk, index) => chunk.sequence !== index);
+}
+
 export async function saveRecordingChunk(recording: Recording, sequence: number, blob: Blob): Promise<void> {
   const database = await db();
   return new Promise((resolve, reject) => {
     const tx = database.transaction(['recordings', 'recordingChunks'], 'readwrite');
-    tx.objectStore('recordings').put({ ...recording, audio: new Blob(), incomplete: true });
-    tx.objectStore('recordingChunks').put({ recordingId: recording.id, sequence, blob } satisfies StoredChunk);
+    const recordings = tx.objectStore('recordings');
+    const existing = recordings.get(recording.id);
+    let validationError: Error | undefined;
+    existing.onsuccess = () => {
+      if (existing.result?.incomplete === false) {
+        validationError = new Error('Нельзя добавить фрагмент к завершённой записи');
+        tx.abort();
+        return;
+      }
+      recordings.put({ ...recording, audio: new Blob(), incomplete: true });
+      tx.objectStore('recordingChunks').put({ recordingId: recording.id, sequence, blob } satisfies StoredChunk);
+    };
     tx.oncomplete = () => { database.close(); resolve(); };
     tx.onerror = () => { database.close(); reject(tx.error); };
-    tx.onabort = () => { database.close(); reject(tx.error ?? new Error('Транзакция отменена')); };
+    tx.onabort = () => { database.close(); reject(validationError ?? tx.error ?? new Error('Транзакция отменена')); };
   });
 }
 
@@ -63,11 +102,31 @@ export async function finalizeRecording(recording: Recording): Promise<void> {
   const database = await db();
   return new Promise((resolve, reject) => {
     const tx = database.transaction(['recordings', 'recordingChunks'], 'readwrite');
-    tx.objectStore('recordings').put({ ...recording, incomplete: false });
-    tx.objectStore('recordingChunks').delete(IDBKeyRange.bound([recording.id, 0], [recording.id, Number.MAX_SAFE_INTEGER]));
+    const chunks = tx.objectStore('recordingChunks');
+    const range = IDBKeyRange.bound([recording.id, 0], [recording.id, Number.MAX_SAFE_INTEGER]);
+    const request = chunks.getAll(range);
+    let validationError: Error | undefined;
+    request.onsuccess = () => {
+      const stored = (request.result as StoredChunk[]).sort((a, b) => a.sequence - b.sequence);
+      if (hasChunkGap(stored)) {
+        validationError = new Error('Пропущен фрагмент аудиозаписи');
+        tx.abort();
+        return;
+      }
+      const size = stored.reduce((sum, chunk) => sum + chunk.blob.size, 0);
+      if (stored.length && size !== recording.audio.size) {
+        validationError = new Error('Аудио финального снимка не совпадает с сохранёнными фрагментами');
+        tx.abort();
+        return;
+      }
+      // The committed chunks, not a potentially stale snapshot, are authoritative.
+      const audio = stored.length ? new Blob(stored.map(chunk => chunk.blob), { type: stored.find(chunk => chunk.blob.type)?.blob.type || recording.audio.type || 'audio/webm' }) : recording.audio;
+      tx.objectStore('recordings').put({ ...recording, audio, incomplete: false });
+      chunks.delete(range);
+    };
     tx.oncomplete = () => { database.close(); resolve(); };
     tx.onerror = () => { database.close(); reject(tx.error); };
-    tx.onabort = () => { database.close(); reject(tx.error ?? new Error('Транзакция отменена')); };
+    tx.onabort = () => { database.close(); reject(validationError ?? tx.error ?? new Error('Транзакция отменена')); };
   });
 }
 
@@ -79,6 +138,10 @@ export async function getRecordingAudio(id: string): Promise<Blob> {
     tx.oncomplete = () => {
       database.close();
       const chunks = (request.result as StoredChunk[]).sort((a, b) => a.sequence - b.sequence);
+      if (hasChunkGap(chunks)) {
+        reject(new Error('Пропущен фрагмент аудиозаписи'));
+        return;
+      }
       resolve(new Blob(chunks.map(chunk => chunk.blob), { type: chunks.find(chunk => chunk.blob.type)?.blob.type || 'audio/webm' }));
     };
     tx.onerror = () => { database.close(); reject(tx.error); };
@@ -95,6 +158,29 @@ export async function deleteRecording(id: string): Promise<void> {
     tx.oncomplete = () => { database.close(); resolve(); };
     tx.onerror = () => { database.close(); reject(tx.error); };
     tx.onabort = () => { database.close(); reject(tx.error ?? new Error('Транзакция отменена')); };
+  });
+}
+
+/** Saves the supplied edited recording without audio and removes its chunks in one transaction. */
+export async function deleteRecordingAudio(recording: Recording): Promise<void> {
+  const database = await db();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(['recordings', 'recordingChunks'], 'readwrite');
+    const recordings = tx.objectStore('recordings');
+    const existing = recordings.get(recording.id);
+    let validationError: Error | undefined;
+    existing.onsuccess = () => {
+      if (recording.incomplete && existing.result?.incomplete === false) {
+        validationError = new Error('Нельзя заменить завершённую запись устаревшим снимком');
+        tx.abort();
+        return;
+      }
+      recordings.put({ ...recording, audio: new Blob() });
+      tx.objectStore('recordingChunks').delete(IDBKeyRange.bound([recording.id, 0], [recording.id, Number.MAX_SAFE_INTEGER]));
+    };
+    tx.oncomplete = () => { database.close(); resolve(); };
+    tx.onerror = () => { database.close(); reject(tx.error); };
+    tx.onabort = () => { database.close(); reject(validationError ?? tx.error ?? new Error('Транзакция отменена')); };
   });
 }
 
