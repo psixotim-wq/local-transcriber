@@ -1,7 +1,7 @@
 import { LiveAudioBatcher, type LiveAudioSegment } from './live-audio';
 
 // No overlap: avoids duplicated words without unreliable text-based deduplication.
-export function createLiveBatcher(sampleRate: number, seconds = 15): LiveAudioBatcher {
+export function createLiveBatcher(sampleRate: number, seconds = 10): LiveAudioBatcher {
   return new LiveAudioBatcher({ sampleRate, segmentSamples: sampleRate * seconds, overlapSamples: 0 });
 }
 

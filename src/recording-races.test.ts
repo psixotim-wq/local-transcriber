@@ -1,6 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createLiveSession, waitForLiveStop } from './App';
 
+it('lets the user explicitly finish saving audio without waiting for inference', async () => {
+  const controller = new AbortController();
+  const waiting = waitForLiveStop(new Promise<void>(() => {}), undefined, controller.signal);
+  controller.abort();
+  await expect(waiting).resolves.toBe(false);
+});
+
+it('waits for slow transcription rather than discarding the final segment', async () => {
+  vi.useFakeTimers();
+  try {
+    const work = new Promise<void>(resolve => setTimeout(resolve, 31000));
+    const waiting = waitForLiveStop(work);
+    await vi.advanceTimersByTimeAsync(31000);
+    await expect(waiting).resolves.toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
 it('allows normal recognition more than three seconds before declaring a timeout', async () => {
   vi.useFakeTimers();
   try {

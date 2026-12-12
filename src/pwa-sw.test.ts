@@ -7,8 +7,8 @@ describe('service worker installation', () => {
     const base = 'https://example.test/local-transcriber/';
     const oldAsset = `${base}assets/old.js`;
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v3', new Map([[oldAsset, 'old script']])],
-      ['local-transcriber-v4', new Map()],
+      ['local-transcriber-v4', new Map([[oldAsset, 'old script']])],
+      ['local-transcriber-v5', new Map()],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
