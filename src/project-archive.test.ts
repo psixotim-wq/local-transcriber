@@ -4,6 +4,18 @@ import { exportProject, importProject } from './project-archive';
 import { listRecordings, saveRecording } from './storage';
 
 describe('project archive', () => {
+  it('rejects a blocked database open instead of hanging', async () => {
+    const json = await exportProject({ id: 'blocked-import', title: 'x', createdAt: 1, audio: new Blob(['x']), segments: [] });
+    const request = {} as IDBOpenDBRequest;
+    const open = vi.spyOn(indexedDB, 'open').mockReturnValue(request);
+    try {
+      const outcome = importProject(json).then(() => 'resolved', () => 'rejected');
+      await Promise.resolve();
+      request.onblocked?.call(request, new Event('blocked') as IDBVersionChangeEvent);
+      await expect(Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve('still pending'), 20))])).resolves.toBe('rejected');
+    } finally { open.mockRestore(); }
+  });
+
   it('round trips audio and metadata into a separate stored recording', async () => {
     const original = { id: 'archive-original', title: 'Запись', createdAt: 123, audio: new Blob([new Uint8Array([0, 1, 255])], { type: 'audio/webm' }), segments: [{ id: 's', speaker: 'A', text: 'hello', start: 0, end: 1 }] };
     await saveRecording(original);

@@ -1,3 +1,5 @@
+import { openLocalDatabase } from './storage';
+
 /**
  * Full v2 backup, format local-transcriber-database v1: UTF-8 JSON envelope
  * {format,version,payload,sha256}. payload is a JSON string containing the two
@@ -96,9 +98,20 @@ export async function exportDatabaseBackup(db: IDBDatabase): Promise<string> {
   for (let i = 0; i < 2; i++) for (const row of rows[i]) packed[i].push(await pack(row, budget));
   const payload = JSON.stringify({ recordings: packed[0], recordingChunks: packed[1] });
   if (payload.length > BACKUP_MAX_CHARS - 256) return fail('archive limit exceeded');
-  return JSON.stringify({ format: 'local-transcriber-database', version: 1, payload, sha256: await hash(utf8(payload)) });
+  const archive = JSON.stringify({ format: 'local-transcriber-database', version: 1, payload, sha256: await hash(utf8(payload)) });
+  if (archive.length > BACKUP_MAX_CHARS) return fail('archive limit exceeded');
+  return archive;
 }
-export async function importDatabaseBackup(db: IDBDatabase, archive: string): Promise<void> {
+export async function createLocalDatabaseBackup(): Promise<string> {
+  const db = await openLocalDatabase();
+  try { return await exportDatabaseBackup(db); } finally { db.close(); }
+}
+export async function restoreLocalDatabaseBackupAsCopies(archive: string): Promise<{ recordings: number; chunks: number }> {
+  const db = await openLocalDatabase();
+  try { return await importDatabaseBackup(db, archive, 'copy'); } finally { db.close(); }
+}
+
+export async function importDatabaseBackup(db: IDBDatabase, archive: string, mode: 'empty' | 'copy' = 'empty'): Promise<{ recordings: number; chunks: number }> {
   if (typeof archive !== 'string' || archive.length > BACKUP_MAX_CHARS) return fail('archive limit exceeded');
   let root: any, payload: any;
   try { root = JSON.parse(archive); } catch { return fail('invalid JSON'); }
@@ -108,16 +121,39 @@ export async function importDatabaseBackup(db: IDBDatabase, archive: string): Pr
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).sort().join(',') !== 'recordingChunks,recordings' || !Array.isArray(payload.recordings) || !Array.isArray(payload.recordingChunks) || payload.recordings.length + payload.recordingChunks.length > MAX_ROWS) return fail('invalid stores');
   const rows: unknown[][] = [[], []], budget = { bytes: 0, nodes: 0 };
   for (let i = 0; i < 2; i++) for (const node of payload[stores[i]]) rows[i].push(await unpack(node, budget));
+  if (mode === 'copy') {
+    const idMap = new Map<string, string>();
+    rows[0] = rows[0].map(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || typeof (value as Record<string, unknown>).id !== 'string') return fail('invalid recording row');
+      const id = (value as Record<string, unknown>).id as string;
+      if (idMap.has(id)) return fail('duplicate recording id');
+      const replacement = crypto.randomUUID(); idMap.set(id, replacement);
+      return { ...(value as Record<string, unknown>), id: replacement };
+    });
+    rows[1] = rows[1].map(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return fail('invalid chunk row');
+      const row = value as Record<string, unknown>;
+      if (typeof row.recordingId !== 'string' || !Number.isSafeInteger(row.sequence) || (row.sequence as number) < 0 || !(row.blob instanceof Blob)) return fail('invalid chunk row');
+      if (!idMap.has(row.recordingId)) idMap.set(row.recordingId, crypto.randomUUID());
+      return { ...row, recordingId: idMap.get(row.recordingId)! };
+    });
+  }
   schema(db);
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([...stores], 'readwrite'); let reason: Error | undefined, pending = 2;
-    for (const name of stores) {
+    const insert = () => {
+      try { for (let i = 0; i < 2; i++) for (const row of rows[i]) tx.objectStore(stores[i]).add(row); }
+      catch (e) { reason = e instanceof Error ? e : new Error(String(e)); tx.abort(); }
+    };
+    if (mode === 'copy') insert();
+    else for (const name of stores) {
       const request = tx.objectStore(name).count();
       request.onsuccess = () => {
         if (request.result !== 0) { reason = new Error('Database backup: target stores must be empty'); tx.abort(); return; }
-        if (--pending === 0) try { for (let i = 0; i < 2; i++) for (const row of rows[i]) tx.objectStore(stores[i]).add(row); } catch (e) { reason = e instanceof Error ? e : new Error(String(e)); tx.abort(); }
+        if (--pending === 0) insert();
       };
     }
     tx.oncomplete = () => resolve(); tx.onabort = () => reject(reason ?? tx.error ?? new Error('Restore aborted')); tx.onerror = () => {};
   });
+  return { recordings: rows[0].length, chunks: rows[1].length };
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { AudioBufferFullError, EmergencyAudioBuffer, loadCommittedAudioChunks } from './emergency-audio';
 import { saveRecordingChunk } from './storage';
@@ -65,6 +65,27 @@ describe('emergency audio buffer', () => {
     await buffer.appendOrRetainOverflow(new Blob(['e']));
     expect(buffer.status.kind).toBe('overflow');
     expect(await (await buffer.export()).text()).toBe('abcde');
+  });
+
+  it('closes a database that opens after a blocked request has already failed', async () => {
+    const open = indexedDB.open.bind(indexedDB);
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = open('late-blocked-open', 2);
+      request.onupgradeneeded = () => { request.result.createObjectStore('recordingChunks'); };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+    const close = vi.spyOn(database, 'close');
+    const request = { result: database, onblocked: null, onerror: null, onsuccess: null, onupgradeneeded: null } as unknown as IDBOpenDBRequest;
+    const openSpy = vi.spyOn(indexedDB, 'open').mockReturnValue(request);
+    try {
+      const pending = loadCommittedAudioChunks('blocked-recording');
+      request.onblocked?.call(request, new Event('blocked') as IDBVersionChangeEvent);
+      await expect(pending).rejects.toThrow('заблокировано');
+      request.onsuccess?.call(request, new Event('success') as IDBVersionChangeEvent);
+      expect(close).toHaveBeenCalled();
+    } finally { openSpy.mockRestore(); close.mockRestore(); }
   });
 
   it('validates the configured byte limit', () => {

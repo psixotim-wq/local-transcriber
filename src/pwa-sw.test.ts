@@ -3,12 +3,39 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 describe('service worker installation', () => {
+  it('uses a fresh cache release key and preserves the active shell during update', async () => {
+    const base = 'https://example.test/local-transcriber/';
+    const oldShell = { version: 'v5 shell' };
+    const stores = new Map<string, Map<string, unknown>>([
+      ['local-transcriber-v5', new Map([[`${base}index.html`, oldShell]])],
+    ]);
+    const handlers: Record<string, (event: any) => void> = {};
+    const caches = {
+      async open(name: string) {
+        if (!stores.has(name)) stores.set(name, new Map());
+        const store = stores.get(name)!;
+        return {
+          async put(key: string, value: unknown) { store.set(key, value); },
+          async addAll(urls: string[]) { for (const url of urls) store.set(url, `cached:${url}`); },
+        };
+      },
+    };
+    const newShell = { version: 'v6 shell', ok: true, clone: () => ({ text: async () => '<script src="/local-transcriber/assets/new.js"></script>' }) };
+    const self = { registration: { scope: base }, addEventListener: (type: string, cb: any) => { handlers[type] = cb; }, skipWaiting: async () => {} };
+    runInNewContext(readFileSync('public/sw.js', 'utf8'), { self, caches, fetch: async () => newShell, URL, Response });
+    let installation!: Promise<unknown>;
+    handlers.install({ waitUntil: (promise: Promise<unknown>) => { installation = promise; } });
+    await installation;
+    expect(stores.get('local-transcriber-v5')?.get(`${base}index.html`)).toBe(oldShell);
+    expect(stores.get('local-transcriber-v6')?.get(`${base}index.html`)).toBe(newShell);
+  });
+
   it('retains old cached assets for already-open pages after activation', async () => {
     const base = 'https://example.test/local-transcriber/';
     const oldAsset = `${base}assets/old.js`;
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v4', new Map([[oldAsset, 'old script']])],
-      ['local-transcriber-v5', new Map()],
+      ['local-transcriber-v5', new Map([[oldAsset, 'old script']])],
+      ['local-transcriber-v6', new Map()],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {

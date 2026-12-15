@@ -18,6 +18,25 @@ describe('local storage', () => {
     } finally { open.mockRestore(); }
   }, 1000);
 
+  it('aborts a versionchange that arrives after a blocked open has rejected', async () => {
+    const request = {} as IDBOpenDBRequest;
+    const createObjectStore = vi.fn();
+    const abort = vi.fn();
+    const open = vi.spyOn(indexedDB, 'open').mockReturnValue(request);
+    const database = { objectStoreNames: { contains: () => false }, createObjectStore, close: vi.fn() } as unknown as IDBDatabase;
+    try {
+      const result = listRecordings();
+      const assertion = expect(result).rejects.toThrow();
+      request.onblocked!.call(request, new Event('blocked') as IDBVersionChangeEvent);
+      await assertion;
+      Object.defineProperty(request, 'result', { value: database });
+      Object.defineProperty(request, 'transaction', { value: { abort } });
+      request.onupgradeneeded!.call(request, new Event('upgradeneeded') as IDBVersionChangeEvent);
+      expect(abort).toHaveBeenCalledOnce();
+      expect(createObjectStore).not.toHaveBeenCalled();
+    } finally { open.mockRestore(); }
+  }, 1000);
+
   it('times out a stalled database open and closes a late success', async () => {
     vi.useFakeTimers();
     const request = {} as IDBOpenDBRequest;
@@ -33,6 +52,16 @@ describe('local storage', () => {
       expect(close).toHaveBeenCalledOnce();
     } finally { open.mockRestore(); vi.useRealTimers(); }
   });
+  it('retries identical chunks without overwriting and rejects conflicting bytes for the same sequence', async () => {
+    const active = { id: 'duplicate-chunk-safety', title: 'Original', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
+    await saveRecordingChunk(active, 0, new Blob(['safe'], { type: 'audio/webm' }));
+    await expect(saveRecordingChunk(active, 0, new Blob(['safe'], { type: 'audio/webm' }))).resolves.toBeUndefined();
+    await expect(saveRecordingChunk({ ...active, title: 'Changed' }, 0, new Blob(['evil'], { type: 'audio/webm' }))).rejects.toThrow();
+    expect(await (await getRecordingAudio(active.id)).text()).toBe('safe');
+    expect((await listRecordings()).find(x => x.id === active.id)?.title).toBe('Original');
+    await deleteRecording(active.id);
+  });
+
   it('rejects gaps without finalizing or deleting chunks', async () => {
     const active = { id: 'gap-check', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
     await saveRecordingChunk(active, 0, new Blob(['a']));
@@ -69,8 +98,8 @@ describe('local storage', () => {
   it('rolls back a failed chunk transaction and preserves earlier audio', async () => {
     const active = { id: 'abort-chunk', title: 'Active', createdAt: 1, audio: new Blob(), segments: [], incomplete: true };
     await saveRecordingChunk(active, 0, new Blob(['safe']));
-    const original = IDBObjectStore.prototype.put;
-    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+    const original = IDBObjectStore.prototype.add;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
       const request = key === undefined ? original.call(this, value) : original.call(this, value, key);
       if (this.name === 'recordingChunks') this.transaction.abort();
       return request;

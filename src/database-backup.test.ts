@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import 'fake-indexeddb/auto';
-import { exportDatabaseBackup, importDatabaseBackup } from './database-backup';
+import { exportDatabaseBackup, importDatabaseBackup, createLocalDatabaseBackup } from './database-backup';
 
 async function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -16,6 +16,63 @@ async function all(db: IDBDatabase, store: string): Promise<any[]> {
   return new Promise((resolve, reject) => { const r = db.transaction(store).objectStore(store).getAll(); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 }
 describe('database backup', () => {
+  it('preserves and migrates a v1 database before creating a backup', async () => {
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('local-transcriber', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('recordings', { keyPath: 'id' });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await write(legacy, 'recordings', { id: 'legacy-v1', title: 'Preserved', createdAt: 1, audio: new Blob(['legacy']), segments: [] });
+    legacy.close();
+    const archive = JSON.parse(await createLocalDatabaseBackup());
+    expect(archive.payload).toContain('legacy-v1');
+  });
+
+  it('exports the application database through the safe convenience entry point', async () => {
+    const appDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('local-transcriber', 2);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains('recordings')) request.result.createObjectStore('recordings', { keyPath: 'id' });
+        if (!request.result.objectStoreNames.contains('recordingChunks')) request.result.createObjectStore('recordingChunks', { keyPath: ['recordingId', 'sequence'] });
+      };
+      request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+    });
+    const id = `backup-entry-${crypto.randomUUID()}`;
+    try {
+      await write(appDb, 'recordings', { id, title: 'Synthetic', createdAt: 1, audio: new Blob(['backup']) });
+      const archive = JSON.parse(await createLocalDatabaseBackup());
+      expect(archive.format).toBe('local-transcriber-database');
+      expect(archive.payload).toContain(id);
+    } finally { appDb.close(); }
+  });
+
+  it('restores a backup as new copies without overwriting existing rows', async () => {
+    const source = await database(), target = await database();
+    try {
+      await write(source, 'recordings', { id: 'shared', title: 'Backup copy', audio: new Blob(['new']), segments: [] });
+      await write(source, 'recordingChunks', { recordingId: 'shared', sequence: 0, blob: new Blob(['chunk']) });
+      await write(source, 'recordingChunks', { recordingId: 'orphan-source', sequence: 4, blob: new Blob(['orphan']) });
+      await write(target, 'recordings', { id: 'shared', title: 'Keep original', audio: new Blob(['old']), segments: [] });
+      const result = await importDatabaseBackup(target, await exportDatabaseBackup(source), 'copy');
+      const records = await all(target, 'recordings'), chunks = await all(target, 'recordingChunks');
+      expect(result).toEqual({ recordings: 1, chunks: 2 });
+      expect(records.find(x => x.id === 'shared')?.title).toBe('Keep original');
+      const imported = records.find(x => x.title === 'Backup copy');
+      expect(imported?.id).not.toBe('shared');
+      expect(await imported.audio.text()).toBe('new');
+      expect(chunks.find(x => x.blob.size === 5)?.recordingId).toBe(imported?.id);
+      expect(chunks.find(x => x.blob.size === 6)?.recordingId).not.toBe('orphan-source');
+    } finally { source.close(); target.close(); }
+  });
+
+  it('does not export an archive that exceeds the importer character limit after JSON escaping', async () => {
+    const source = await database();
+    try {
+      await write(source, 'recordings', { id: 'large', text: '"'.repeat(7 * 1024 * 1024) });
+      await expect(exportDatabaseBackup(source)).rejects.toThrow(/archive limit/);
+    } finally { source.close(); }
+  });
   it('rejects corrupted payload without changing destination', async () => {
     const source = await database(), target = await database();
     try {

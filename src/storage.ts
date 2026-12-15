@@ -1,6 +1,7 @@
 export interface Segment { id: string; speaker: string; text: string; start?: number; end?: number }
 export interface Recording { id: string; title: string; createdAt: number; audio: Blob; segments: Segment[]; /** True only while audio capture has not been finalized. */ incomplete?: boolean }
-const db = () => new Promise<IDBDatabase>((resolve, reject) => {
+export function openLocalDatabase(): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open('local-transcriber', 2);
   let settled = false;
   const fail = (error: Error | DOMException) => {
@@ -12,6 +13,7 @@ const db = () => new Promise<IDBDatabase>((resolve, reject) => {
   const timer = setTimeout(() => fail(new Error('Превышено время открытия IndexedDB')), 10000);
   request.onblocked = () => fail(new Error('Открытие IndexedDB заблокировано другим подключением'));
   request.onupgradeneeded = () => {
+    if (settled) { request.transaction?.abort(); return; }
     const database = request.result;
     if (!database.objectStoreNames.contains('recordings')) database.createObjectStore('recordings', { keyPath: 'id' });
     if (!database.objectStoreNames.contains('recordingChunks')) database.createObjectStore('recordingChunks', { keyPath: ['recordingId', 'sequence'] });
@@ -23,7 +25,9 @@ const db = () => new Promise<IDBDatabase>((resolve, reject) => {
     resolve(request.result);
   };
   request.onerror = () => fail(request.error ?? new Error('Не удалось открыть IndexedDB'));
-});
+  });
+}
+const db = openLocalDatabase;
 export async function saveRecording(recording: Recording): Promise<IDBValidKey> {
   const database = await db();
   return new Promise((resolve, reject) => {
@@ -83,16 +87,34 @@ export async function saveRecordingChunk(recording: Recording, sequence: number,
     const recordings = tx.objectStore('recordings');
     const existing = recordings.get(recording.id);
     let validationError: Error | undefined;
+    let duplicate: StoredChunk | undefined;
     existing.onsuccess = () => {
       if (existing.result?.incomplete === false) {
         validationError = new Error('Нельзя добавить фрагмент к завершённой записи');
         tx.abort();
         return;
       }
-      recordings.put({ ...recording, audio: new Blob(), incomplete: true });
-      tx.objectStore('recordingChunks').put({ recordingId: recording.id, sequence, blob } satisfies StoredChunk);
+      const chunks = tx.objectStore('recordingChunks');
+      const prior = chunks.get([recording.id, sequence]);
+      prior.onsuccess = () => {
+        if (prior.result) { duplicate = prior.result as StoredChunk; return; }
+        recordings.put({ ...recording, audio: new Blob(), incomplete: true });
+        chunks.add({ recordingId: recording.id, sequence, blob } satisfies StoredChunk);
+      };
     };
-    tx.oncomplete = () => { database.close(); resolve(); };
+    tx.oncomplete = () => {
+      database.close();
+      if (!duplicate) { resolve(); return; }
+      const priorBlob = duplicate.blob;
+      if (priorBlob.size !== blob.size || priorBlob.type !== blob.type) {
+        reject(new Error('Конфликт повторного фрагмента аудиозаписи')); return;
+      }
+      Promise.all([priorBlob.arrayBuffer(), blob.arrayBuffer()]).then(([a, b]) => {
+        const first = new Uint8Array(a), second = new Uint8Array(b);
+        if (first.every((value, index) => value === second[index])) resolve();
+        else reject(new Error('Конфликт повторного фрагмента аудиозаписи'));
+      }, reject);
+    };
     tx.onerror = () => { database.close(); reject(tx.error); };
     tx.onabort = () => { database.close(); reject(validationError ?? tx.error ?? new Error('Транзакция отменена')); };
   });

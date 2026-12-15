@@ -1,3 +1,5 @@
+import { openLocalDatabase } from './storage';
+
 export type EmergencyAudioStatus = {
   kind: 'healthy' | 'degraded' | 'overflow';
   error?: Error;
@@ -88,13 +90,7 @@ export class EmergencyAudioBuffer {
 
 /** Reads the actual committed prefix from the existing local-transcriber store. */
 export async function loadCommittedAudioChunks(recordingId: string): Promise<Blob[]> {
-  const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('local-transcriber', 2);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Не удалось открыть IndexedDB'));
-    request.onupgradeneeded = () => { request.transaction?.abort(); };
-    request.onblocked = () => reject(new Error('Открытие IndexedDB заблокировано'));
-  });
+  const database = await openLocalDatabase();
   try {
     return await new Promise<Blob[]>((resolve, reject) => {
       const tx = database.transaction('recordingChunks', 'readonly');

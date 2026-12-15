@@ -1,3 +1,4 @@
+import { openLocalDatabase } from './storage';
 import type { Recording, Segment } from './storage';
 
 // Version 1 is a single UTF-8 JSON document; audio.data is canonical RFC 4648 base64.
@@ -87,15 +88,7 @@ export async function importProject(json: string): Promise<Recording> {
   const audio = object(root.audio, ['type', 'data']);
   const type = mime(audio.type);
   const bytes = decode(audio.data);
-  const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('local-transcriber', 2);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains('recordings')) request.result.createObjectStore('recordings', { keyPath: 'id' });
-      if (!request.result.objectStoreNames.contains('recordingChunks')) request.result.createObjectStore('recordingChunks', { keyPath: ['recordingId', 'sequence'] });
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+  const database = await openLocalDatabase();
   try {
     const recording: Recording = { id: crypto.randomUUID(), ...meta, audio: new Blob([bytes], { type }) };
     await new Promise<void>((resolve, reject) => {
