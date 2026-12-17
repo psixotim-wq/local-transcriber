@@ -64,4 +64,47 @@ describe('live recording coordination', () => {
     const count = work.mock.calls.length; emit(audio); await Promise.resolve();
     expect(work).toHaveBeenCalledTimes(count); expect(count).toBeLessThan(20);
   });
+
+  it('reports the active fragment, waiting queue and contiguous recognized audio range', async () => {
+    const firstStarted = deferred<void>(); const secondStarted = deferred<void>();
+    const firstGate = deferred<void>(); const secondGate = deferred<void>();
+    const states: Array<{ current: { startSeconds: number; endSeconds: number } | null; queuedSegments: number; pendingSegments: number; processedThroughSeconds: number }> = [];
+    let emit!: (value: typeof audio) => void;
+    const session = createLiveSession(
+      async callback => { emit = callback; return async () => {}; },
+      async segment => {
+        if (segment.startSample === 0) { firstStarted.resolve(); await firstGate.promise; }
+        else { secondStarted.resolve(); await secondGate.promise; }
+      },
+      () => {},
+      () => {},
+      state => states.push(state),
+    );
+    await Promise.resolve();
+    emit(audio); emit({ ...audio, startSample: 1, endSample: 2 });
+    await firstStarted.promise;
+    expect(states.at(-1)).toMatchObject({ current: { startSeconds: 0, endSeconds: 1 }, queuedSegments: 1, pendingSegments: 2, processedThroughSeconds: 0 });
+    firstGate.resolve();
+    await secondStarted.promise;
+    expect(states.at(-1)).toMatchObject({ current: { startSeconds: 1, endSeconds: 2 }, queuedSegments: 0, pendingSegments: 1, processedThroughSeconds: 1 });
+    secondGate.resolve();
+    await session.stop();
+    expect(states.at(-1)).toMatchObject({ current: null, queuedSegments: 0, pendingSegments: 0, processedThroughSeconds: 2 });
+  });
+
+  it('does not mark intentionally cancelled inference as completed or failed', async () => {
+    const states: Array<{ processedThroughSeconds: number; failedSegments: number; pendingSegments: number }> = [];
+    let emit!: (value: typeof audio) => void;
+    const session = createLiveSession(
+      async callback => { emit = callback; return async () => {}; },
+      async () => 'cancelled',
+      () => {},
+      () => {},
+      state => states.push(state),
+    );
+    await Promise.resolve();
+    emit(audio);
+    await session.stop();
+    expect(states.at(-1)).toMatchObject({ processedThroughSeconds: 0, failedSegments: 0, pendingSegments: 0 });
+  });
 });

@@ -5,9 +5,9 @@ import { runInNewContext } from 'node:vm';
 describe('service worker installation', () => {
   it('uses a fresh cache release key and preserves the active shell during update', async () => {
     const base = 'https://example.test/local-transcriber/';
-    const oldShell = { version: 'v5 shell' };
+    const oldShell = { version: 'v6 shell' };
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v5', new Map([[`${base}index.html`, oldShell]])],
+      ['local-transcriber-v6', new Map([[`${base}index.html`, oldShell]])],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
@@ -20,22 +20,22 @@ describe('service worker installation', () => {
         };
       },
     };
-    const newShell = { version: 'v6 shell', ok: true, clone: () => ({ text: async () => '<script src="/local-transcriber/assets/new.js"></script>' }) };
+    const newShell = { version: 'v7 shell', ok: true, clone: () => ({ text: async () => '<script src="/local-transcriber/assets/new.js"></script>' }) };
     const self = { registration: { scope: base }, addEventListener: (type: string, cb: any) => { handlers[type] = cb; }, skipWaiting: async () => {} };
     runInNewContext(readFileSync('public/sw.js', 'utf8'), { self, caches, fetch: async () => newShell, URL, Response });
     let installation!: Promise<unknown>;
     handlers.install({ waitUntil: (promise: Promise<unknown>) => { installation = promise; } });
     await installation;
-    expect(stores.get('local-transcriber-v5')?.get(`${base}index.html`)).toBe(oldShell);
-    expect(stores.get('local-transcriber-v6')?.get(`${base}index.html`)).toBe(newShell);
+    expect(stores.get('local-transcriber-v6')?.get(`${base}index.html`)).toBe(oldShell);
+    expect(stores.get('local-transcriber-v7')?.get(`${base}index.html`)).toBe(newShell);
   });
 
   it('retains old cached assets for already-open pages after activation', async () => {
     const base = 'https://example.test/local-transcriber/';
     const oldAsset = `${base}assets/old.js`;
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v5', new Map([[oldAsset, 'old script']])],
-      ['local-transcriber-v6', new Map()],
+      ['local-transcriber-v6', new Map([[oldAsset, 'old script']])],
+      ['local-transcriber-v7', new Map()],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
@@ -56,7 +56,7 @@ describe('service worker installation', () => {
   });
   it('does not overwrite the active release cache when a new install fails', async () => {
     const old = new Map([['https://example.test/local-transcriber/index.html', 'old shell']]);
-    const stores = new Map<string, Map<string, unknown>>([['local-transcriber-v3', old]]);
+    const stores = new Map<string, Map<string, unknown>>([['local-transcriber-v6', old]]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
       async open(name: string) {
