@@ -1,5 +1,5 @@
 // Change this cache name for every service worker release; never reuse an active cache.
-const CACHE = 'local-transcriber-v9';
+const CACHE = 'local-transcriber-v10';
 const BASE = self.registration.scope;
 const url = path => new URL(path, BASE).href;
 self.addEventListener('install', event => {
