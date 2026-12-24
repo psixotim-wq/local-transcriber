@@ -30,7 +30,9 @@ it('puts recording and status first and exposes compact settings and saving dial
   expect(app).toContain("data-capture-state={finishing ? 'finishing' : recording ? 'recording' : 'idle'}");
   expect(css).toContain('.drawer-launchers');
   expect(css).toContain('.tool-dialog::backdrop');
-  expect(css).toContain('grid-template-columns:repeat(2,minmax(0,1fr))');
+  expect(css).toContain('.utility-actions{display:flex');
+  expect(css).toContain('min-height:44px');
+  expect(app).toContain('className="workspace-logo"');
   expect(css).toContain('main[data-capture-state="finishing"]>.capture');
   expect(css).toContain('env(safe-area-inset-top');
   expect(css).toContain('.live-panel{position:static;');

@@ -12,8 +12,8 @@ it('keeps transcript cards in the dark theme with a readable speaker label', () 
 it('keeps project controls inside the responsive saving dialog', () => {
   const css = readFileSync('src/dark-theme.css', 'utf8');
   expect(css).toContain('.layout{display:block;min-height:100vh}');
-  expect(css).toContain('.drawer-launchers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))');
-  expect(css).toContain('max-width:560px;margin:0 auto;');
+  expect(css).toContain('.drawer-launchers{display:flex;justify-content:space-between');
+  expect(css).toContain('width:min(1140px,100%);margin:0 auto;');
   expect(css).toContain('.tool-dialog{box-sizing:border-box;position:fixed;');
   expect(css).toContain('overflow:auto;overflow-x:hidden;overscroll-behavior:contain');
   expect(css).toContain('.tool-dialog .sidebar{min-width:0;max-width:none;padding:0;position:static;height:auto;overflow:visible;border:0;background:transparent}');

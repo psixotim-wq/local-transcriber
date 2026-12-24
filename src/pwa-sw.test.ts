@@ -7,7 +7,7 @@ describe('service worker installation', () => {
     const base = 'https://example.test/local-transcriber/';
     const oldShell = { version: 'v6 shell' };
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v7', new Map([[`${base}index.html`, oldShell]])],
+      ['local-transcriber-v8', new Map([[`${base}index.html`, oldShell]])],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
@@ -26,16 +26,16 @@ describe('service worker installation', () => {
     let installation!: Promise<unknown>;
     handlers.install({ waitUntil: (promise: Promise<unknown>) => { installation = promise; } });
     await installation;
-    expect(stores.get('local-transcriber-v7')?.get(`${base}index.html`)).toBe(oldShell);
-    expect(stores.get('local-transcriber-v8')?.get(`${base}index.html`)).toBe(newShell);
+    expect(stores.get('local-transcriber-v8')?.get(`${base}index.html`)).toBe(oldShell);
+    expect(stores.get('local-transcriber-v9')?.get(`${base}index.html`)).toBe(newShell);
   });
 
   it('retains old cached assets for already-open pages after activation', async () => {
     const base = 'https://example.test/local-transcriber/';
     const oldAsset = `${base}assets/old.js`;
     const stores = new Map<string, Map<string, unknown>>([
-      ['local-transcriber-v7', new Map([[oldAsset, 'old script']])],
-      ['local-transcriber-v8', new Map()],
+      ['local-transcriber-v8', new Map([[oldAsset, 'old script']])],
+      ['local-transcriber-v9', new Map()],
     ]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
@@ -56,7 +56,7 @@ describe('service worker installation', () => {
   });
   it('does not overwrite the active release cache when a new install fails', async () => {
     const old = new Map([['https://example.test/local-transcriber/index.html', 'old shell']]);
-    const stores = new Map<string, Map<string, unknown>>([['local-transcriber-v7', old]]);
+    const stores = new Map<string, Map<string, unknown>>([['local-transcriber-v8', old]]);
     const handlers: Record<string, (event: any) => void> = {};
     const caches = {
       async open(name: string) {
