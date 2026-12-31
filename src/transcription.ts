@@ -1,3 +1,4 @@
+import { decodeMp4Windows, isMp4Audio, LONG_AUDIO_SECONDS, readMp4Index, type AudioIndex } from './mp4-audio';
 import { DEFAULT_MODEL, type ModelChoice } from './model-choice';
 import { TranscriptionClient, type TranscriptionProgress, type TranscriptionResult } from './transcription-client';
 export type { TranscriptionProgress, TranscriptionResult } from './transcription-client';
@@ -63,7 +64,46 @@ export async function transcribe(file: Blob, options: TranscriptionOptions = {})
   if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const model = options.model ?? DEFAULT_MODEL;
   await client.initialize(model, options.onProgress);
-  const audio = await decodeAudio(file);
+  const mp4 = await isMp4Audio(file);
+  let index: AudioIndex | undefined;
+  if (mp4) {
+    options.onProgress?.({ phase: 'initializing', detail: 'Проверяем формат и длительность аудио' });
+    try { index = await readMp4Index(file, options.signal); }
+    catch (error) {
+      if (options.signal?.aborted || file.size > 16 * 1024 * 1024) throw error;
+      // Existing decoder remains available for short non-AAC or fragmented recordings.
+    }
+  }
+  if (index && index.duration > LONG_AUDIO_SECONDS) return transcribeMp4(file, index, options);
+  let audio: Float32Array;
+  try { audio = await decodeAudio(file); }
+  catch (error) {
+    if (options.signal?.aborted || !index) throw error;
+    return transcribeMp4(file, index, options);
+  }
   if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   return client.transcribe(audio, options);
+}
+
+/** For long AAC/M4A, never allocate all decoded PCM or pass it all to the model. */
+async function transcribeMp4(file: Blob, index: AudioIndex, options: TranscriptionOptions): Promise<TranscriptionResult> {
+  const segments: TranscriptionResult['segments'] = [];
+  const texts: string[] = [];
+  let offset = 0, completed = 0;
+  for await (const window of decodeMp4Windows(file, index, options.signal)) {
+    const duration = window.samples.length / window.sampleRate;
+    const result = await transcribePcm(window.samples, window.sampleRate, {
+      ...options, diarize: false,
+      onProgress: p => {
+        if (p.phase === 'transcribing') options.onProgress?.({ phase: 'transcribing', progress: completed + (window.progress - completed) * p.progress });
+        else options.onProgress?.(p);
+      },
+    });
+    for (const segment of result.segments) segments.push({ ...segment, start: offset + segment.start, end: offset + segment.end, speaker: null });
+    if (result.text.trim()) texts.push(result.text.trim());
+    offset += duration; completed = window.progress;
+    options.onProgress?.({ phase: 'transcribing', progress: completed });
+  }
+  if (!offset) throw new Error('Не удалось декодировать аудио');
+  return { text: texts.join(' '), segments, diarization: 'unavailable' };
 }
