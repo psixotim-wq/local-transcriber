@@ -24,3 +24,15 @@ export function renameSpeaker<T extends Segment>(segments: readonly T[], segment
   const selected = segments.find(segment => segment.id === segmentId);
   return segments.map(segment => selected && (scope === 'all' ? segment.speaker === selected.speaker : segment === selected) ? { ...segment, speaker: name } : segment);
 }
+
+/** Preserve transcript text exactly; never invent a timestamp when splitting by text position. */
+export function splitSegmentAt(segments: readonly Segment[], id: string, at: number, newId: string, boundary?: number): Segment[] {
+  const selected = segments.find(s => s.id === id);
+  if (!selected || !Number.isInteger(at) || at <= 0 || at >= selected.text.length || !selected.text.slice(0, at).trim() || !selected.text.slice(at).trim() || segments.some(s => s.id === newId)) return [...segments];
+  const used = new Set(segments.map(s => s.speaker));
+  let n = used.size + 1; while (used.has(`Спикер ${n}`)) n++;
+  const validBoundary = boundary != null && Number.isFinite(boundary) && selected.start != null && selected.end != null && boundary > selected.start && boundary < selected.end ? boundary : undefined;
+  const left = { ...selected, text: selected.text.slice(0, at), end: validBoundary };
+  const right = { ...selected, id: newId, text: selected.text.slice(at), speaker: `Спикер ${n}`, start: validBoundary };
+  return segments.flatMap(s => s.id === id ? [left, right] : [s]);
+}

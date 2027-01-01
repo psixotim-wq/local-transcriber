@@ -82,7 +82,7 @@ export class TranscriptionClient {
     return this.initialization;
   }
 
-  transcribe(audio: Float32Array, options: { onProgress?: (progress: TranscriptionProgress) => void; signal?: AbortSignal; diarize?: boolean } = {}): Promise<TranscriptionResult> {
+  transcribe(audio: Float32Array, options: { onProgress?: (progress: TranscriptionProgress) => void; signal?: AbortSignal; diarize?: boolean; speakerSession?: string } = {}): Promise<TranscriptionResult> {
     if (!this.worker || !this.model || this.readyModel !== this.model) {
       return Promise.reject(new Error('Модель распознавания ещё не готова'));
     }
@@ -100,10 +100,12 @@ export class TranscriptionClient {
         signal: options.signal,
         abort,
       });
-      try { this.worker!.postMessage({ id, type: 'transcribe', audio, diarize: options.diarize ?? true }, [audio.buffer]); }
+      try { this.worker!.postMessage({ id, type: 'transcribe', audio, diarize: options.diarize ?? true, speakerSession: options.speakerSession }, [audio.buffer]); }
       catch (error) { this.settle(id, error instanceof Error ? error : new Error(String(error))); }
     });
   }
+
+  endSpeakerSession(speakerSession: string) { try { this.worker?.postMessage({ id: 0, type: 'end-speakers', speakerSession }); } catch { /* worker stopped */ } }
 
   private handleMessage(message: WorkerResponse): void {
     if (message.id == null) return;

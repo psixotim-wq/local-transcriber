@@ -8,6 +8,7 @@ export type TranscriptionOptions = {
   signal?: AbortSignal;
   /** Skip slow optional speaker diarization for incremental live chunks. */
   diarize?: boolean;
+  speakerSession?: string;
   /** Point to locally served ONNX Runtime WASM assets for reliable offline use. */
   wasmPaths?: string;
   /** Disable Hugging Face downloads; requires all model files in cache or localModelPath. */
@@ -89,21 +90,25 @@ export async function transcribe(file: Blob, options: TranscriptionOptions = {})
 async function transcribeMp4(file: Blob, index: AudioIndex, options: TranscriptionOptions): Promise<TranscriptionResult> {
   const segments: TranscriptionResult['segments'] = [];
   const texts: string[] = [];
-  let offset = 0, completed = 0;
+  let offset = 0, completed = 0, labeled = false;
+  const speakerSession = options.diarize ? crypto.randomUUID() : undefined;
+  try {
   for await (const window of decodeMp4Windows(file, index, options.signal)) {
     const duration = window.samples.length / window.sampleRate;
     const result = await transcribePcm(window.samples, window.sampleRate, {
-      ...options, diarize: false,
+      ...options, diarize: Boolean(speakerSession), speakerSession,
       onProgress: p => {
         if (p.phase === 'transcribing') options.onProgress?.({ phase: 'transcribing', progress: completed + (window.progress - completed) * p.progress });
         else options.onProgress?.(p);
       },
     });
-    for (const segment of result.segments) segments.push({ ...segment, start: offset + segment.start, end: offset + segment.end, speaker: null });
+    for (const segment of result.segments) segments.push({ ...segment, start: offset + segment.start, end: offset + segment.end, speaker: segment.speaker });
+    if (result.diarization === 'available') labeled = true;
     if (result.text.trim()) texts.push(result.text.trim());
     offset += duration; completed = window.progress;
     options.onProgress?.({ phase: 'transcribing', progress: completed });
   }
   if (!offset) throw new Error('Не удалось декодировать аудио');
-  return { text: texts.join(' '), segments, diarization: 'unavailable' };
+  return { text: texts.join(' '), segments, diarization: labeled ? 'available' : 'unavailable' };
+  } finally { if(speakerSession) client.endSpeakerSession(speakerSession); }
 }

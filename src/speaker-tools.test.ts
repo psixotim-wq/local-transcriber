@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatTranscriptText, numberSpeakers, renameSpeaker } from './speaker-tools';
+import { formatTranscriptText, numberSpeakers, renameSpeaker, splitSegmentAt } from './speaker-tools';
 
 const segments = [
   { id: '1', speaker: 'Аня', text: 'Привет', start: 0, end: 1 },
@@ -46,4 +46,16 @@ it('includes speaker number and editable name in exported transcript text', () =
   expect(formatTranscriptText(segments)).toBe(
     'Спикер 1 — Аня [0:00]: Привет\n\nСпикер 2 — Борис [0:01]: Да\n\nСпикер 1 — Аня [0:02]: Пока',
   );
+});
+
+it('splits at cursor, keeps exact text and uses a fresh speaker without invented timestamp', () => {
+  const source = [{ id:'a', speaker:'Спикер 1', text:'Привет. Как дела?', start:0, end:10 }];
+  const result = splitSegmentAt(source, 'a', 8, 'b');
+  expect(result).toHaveLength(2);
+  expect(result.map(s=>s.text).join('')).toBe(source[0].text);
+  expect(result[0].start).toBe(0); expect(result[0].end).toBeUndefined();
+  expect(result[1].start).toBeUndefined(); expect(result[1].end).toBe(10);
+  expect(result[1].speaker).toBe('Спикер 2');
+  expect(source).toHaveLength(1);
+  expect(splitSegmentAt(source,'a',0,'b')).toEqual(source);
 });

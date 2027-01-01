@@ -1,10 +1,12 @@
 import { env, pipeline, AutoModel, AutoModelForAudioFrameClassification, AutoProcessor } from '@huggingface/transformers';
 import { diarize, DEFAULT_DIARIZE_CONFIG } from '@yourdevice/engine';
 import type { TranscriptionProgress, TranscriptionResult } from './transcription';
+import { SpeakerClusters, speakerSpans } from './speaker-stream';
 
 type Request =
   | { id: number; type: 'initialize'; model: string; wasmPaths?: string; offline?: boolean; localModelPath?: string }
-  | { id: number; type: 'transcribe'; audio: Float32Array; diarize?: boolean };
+  | { id: number; type: 'transcribe'; audio: Float32Array; diarize?: boolean; speakerSession?: string }
+  | { id: number; type: 'end-speakers'; speakerSession: string };
 type Runtime = { transcribe: (audio: Float32Array, progress: (p: TranscriptionProgress) => void, diarize?: boolean) => Promise<TranscriptionResult> };
 
 let activeModel: string | null = null;
@@ -35,7 +37,7 @@ async function createRuntime(data: Extract<Request, { type: 'initialize' }>, id:
     progress_callback: (detail: unknown) => report(id, { phase: 'initializing', detail: `Загружаем компоненты Whisper: ${String((detail as { file?: unknown })?.file ?? 'подготовка')}` }),
   });
   return {
-    async transcribe(audio, progress, includeDiarization = true) {
+    async transcribe(audio, progress) {
       const size = 25 * 16000;
       const segments: TranscriptionResult['segments'] = [];
       const texts: string[] = [];
@@ -59,45 +61,73 @@ async function createRuntime(data: Extract<Request, { type: 'initialize' }>, id:
         }
         progress({ phase: 'transcribing', progress: Math.min(1, (Math.floor(offset / size) + 1) / count) });
       }
-      let status: TranscriptionResult['diarization'] = 'unavailable';
-      if (includeDiarization) {
-        try {
-          const segRepo = 'onnx-community/pyannote-segmentation-3.0';
-          const embRepo = 'onnx-community/wespeaker-voxceleb-resnet34-LM';
-          const opts = { device: 'wasm' as const, dtype: 'q8' as const };
-          report(id, { phase: 'initializing', detail: 'Проверяем разделение спикеров' });
-          const [segModel, segProcessor, embModel, embProcessor] = await Promise.all([
-            AutoModelForAudioFrameClassification.from_pretrained(segRepo, opts), AutoProcessor.from_pretrained(segRepo),
-            AutoModel.from_pretrained(embRepo, opts), AutoProcessor.from_pretrained(embRepo),
-          ]);
-          try {
-            const turns = await diarize(audio,
-              async samples => (await segModel(await segProcessor(samples))).logits.tolist()[0] as number[][],
-              async samples => {
-                const output = await embModel(await embProcessor(samples));
-                const tensor = output.embeddings ?? output.logits ?? Object.values(output)[0];
-                return Float32Array.from(tensor.tolist()[0] as number[]);
-              }, { ...DEFAULT_DIARIZE_CONFIG, clusterThreshold: 0.5 });
-            for (const segment of segments) {
-              let best = 0;
-              for (const turn of turns) {
-                const overlap = Math.max(0, Math.min(segment.end, turn.end) - Math.max(segment.start, turn.start));
-                if (overlap > best) { best = overlap; segment.speaker = turn.speaker; }
-              }
-            }
-            if (turns.length) status = 'available';
-          } finally { await Promise.all([segModel.dispose(), embModel.dispose()]); }
-        } catch (error) {
-          progress({ phase: 'initializing', detail: `Автоматическое разделение спикеров недоступно: ${String(error)}` });
-        }
-      }
-      return { text: texts.filter(Boolean).join(' '), segments, diarization: status };
+      return { text: texts.filter(Boolean).join(' '), segments, diarization: 'unavailable' };
     },
   };
 }
 
+
+type SpeakerModels = { segment: (samples:Float32Array)=>Promise<number[][]>; embed:(samples:Float32Array)=>Promise<Float32Array>; dispose:()=>Promise<void> };
+async function loadSpeakerModels(): Promise<SpeakerModels> {
+  const segRepo='onnx-community/pyannote-segmentation-3.0', embRepo='onnx-community/wespeaker-voxceleb-resnet34-LM';
+  // Pyannote provides model.onnx; WeSpeaker provides quantized weights. All inference stays local.
+  const segModel=await AutoModelForAudioFrameClassification.from_pretrained(segRepo,{device:'wasm',dtype:'fp32'});
+  let embModel: Awaited<ReturnType<typeof AutoModel.from_pretrained>>|undefined;
+  try {
+    const segProcessor=await AutoProcessor.from_pretrained(segRepo);
+    embModel=await AutoModel.from_pretrained(embRepo,{device:'wasm',dtype:'q8'});
+    const embProcessor=await AutoProcessor.from_pretrained(embRepo), em=embModel;
+    return {
+      segment:async samples=>(await segModel(await segProcessor(samples))).logits.tolist()[0] as number[][],
+      embed:async samples=>{const output=await em(await embProcessor(samples)); const tensor=output.embeddings??output.logits??Object.values(output)[0]; return Float32Array.from(tensor.tolist()[0] as number[]);},
+      dispose:async()=>{await Promise.allSettled([segModel.dispose(),em.dispose()]);}
+    };
+  } catch(error) { await Promise.allSettled([segModel.dispose(),embModel?.dispose()]); throw error; }
+}
+let speakerState: { id: string; clusters: SpeakerClusters; models: Promise<SpeakerModels>; failed: boolean }|null=null;
+async function clearSpeakers(session?:string) {
+  if(!speakerState || (session&&speakerState.id!==session))return;
+  const previous=speakerState; speakerState=null;
+  try{await (await previous.models).dispose();}catch{ /* model load failed; the loader disposes partial state */ }
+}
+async function recognizeWithSpeakers(rt:Runtime, audio:Float32Array, progress:(p:TranscriptionProgress)=>void, session:string):Promise<TranscriptionResult>{
+  if(speakerState?.id!==session){await clearSpeakers();progress({phase:'initializing',detail:'Загружаем локальные модели разделения спикеров'});speakerState={id:session,clusters:new SpeakerClusters(),models:loadSpeakerModels(),failed:false};}
+  const state=speakerState; const segments:TranscriptionResult['segments']=[]; const texts:string[]=[];
+  let models:SpeakerModels|undefined;
+  if(!state.failed){try{models=await state.models;}catch{state.failed=true;}}
+  if(!models){progress({phase:'initializing',detail:'Модели спикеров недоступны; продолжаем распознавание без них'});return rt.transcribe(audio,progress,false);}
+  const windowSize=25*16000;
+  let labeled=false;
+  for(let offset=0;offset<audio.length;offset+=windowSize){
+    const win=audio.subarray(offset,Math.min(offset+windowSize,audio.length));
+    let spans= speakerSpans(win.length,[],new Map());
+    if(!state.failed){
+      try{
+        progress({phase:'initializing',detail:'Определяем голоса в очередном фрагменте (экспериментально)'});
+        const turns=await diarize(win,models.segment,models.embed,{...DEFAULT_DIARIZE_CONFIG,clusterThreshold:0.6});
+        const names=new Map<string,string|null>(), used=new Set<string>();
+        for(const voice of new Set(turns.map(t=>t.speaker))){
+          const best=turns.filter(t=>t.speaker===voice).sort((a,b)=>(b.end-b.start)-(a.end-a.start))[0]!;
+          if(best.end-best.start<1.25){names.set(voice,null);continue;}
+          const start=Math.max(best.start,(best.start+best.end)/2-1.5), end=Math.min(best.end,start+3);
+          const embedding=await models.embed(win.subarray(Math.floor(start*16000),Math.floor(end*16000)));
+          names.set(voice,state.clusters.assign(embedding,used));
+        }
+        spans=speakerSpans(win.length,turns,names);
+      }catch{state.failed=true;progress({phase:'initializing',detail:'Разделение спикеров прервано; сохраняем распознавание текста'});}
+    }
+    for(const span of spans){
+      const result=await rt.transcribe(win.subarray(span.from,span.to), p=>{if(p.phase==='transcribing') progress({phase:'transcribing',progress:(offset+span.from+(span.to-span.from)*p.progress)/audio.length});else progress(p);},false);
+      const base=(offset+span.from)/16000;
+      for(const seg of result.segments){segments.push({...seg,start:base+seg.start,end:base+seg.end,speaker:span.speaker});if(span.speaker)labeled=true;}
+      if(result.text.trim())texts.push(result.text.trim());
+    }
+  }
+  return {text:texts.join(' '),segments,diarization:labeled?'available':'unavailable'};
+}
 async function handle(data: Request): Promise<void> {
   try {
+    if (data.type === 'end-speakers') { await clearSpeakers(data.speakerSession); return; }
     if (data.type === 'initialize') {
       if (activeModel !== data.model) {
         runtime = null;
@@ -111,7 +141,11 @@ async function handle(data: Request): Promise<void> {
     }
     if (!(data.audio instanceof Float32Array) || !data.audio.length) throw new Error('Audio contains no samples');
     if (!runtime) throw new Error('Модель распознавания ещё не готова');
-    const result = await runtime.transcribe(data.audio, progress => report(data.id, progress), data.diarize);
+        const progress=(p:TranscriptionProgress)=>report(data.id,p);
+    const session=data.speakerSession??`single-${data.id}`;
+    let result:TranscriptionResult;
+    try { result=data.diarize?await recognizeWithSpeakers(runtime,data.audio,progress,session):await runtime.transcribe(data.audio,progress,false); }
+    finally { if(data.diarize&&!data.speakerSession)await clearSpeakers(session); }
     self.postMessage({ id: data.id, type: 'result', result });
   } catch (error) {
     if (data.type === 'initialize') { runtime = null; activeModel = null; initialization = null; }

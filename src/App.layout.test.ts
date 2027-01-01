@@ -59,3 +59,16 @@ it('closes modal drawers on Escape and returns focus to the launcher', () => {
   expect(app).toContain('const closeToolDrawer = () => {');
   expect(app).toContain('if (trigger?.isConnected) trigger.focus();');
 });
+
+it('places save/export controls before transcript and retains split and speaker tools', () => {
+  const app = readFileSync('src/App.tsx', 'utf8');
+  const toolbar=app.indexOf('className="actions transcript-save-actions"');
+  const mapping=app.indexOf('draft.segments.map((seg, i)');
+  expect(toolbar).toBeGreaterThan(app.indexOf('className="transcripthead"'));
+  expect(toolbar).toBeLessThan(mapping);
+  expect(app.slice(toolbar,mapping)).toContain('Сохранить правки в браузере');
+  expect(app.slice(toolbar,mapping)).toContain('Экспорт текста');
+  expect(app).toContain('Разделить по курсору');
+  expect(app).toContain('list="speaker-names"');
+  expect(app).toContain('diarize: autoSpeakers');
+});
